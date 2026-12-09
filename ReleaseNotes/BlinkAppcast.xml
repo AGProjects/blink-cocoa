@@ -6,6 +6,34 @@
       <description>Most recent changes with links to updates</description>
       <language>en</language>
          <item>
+            <title>Version 11.4.2</title>
+            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+		<sparkle:releaseNotesLink>
+			https://blink.sipthor.net/ReleaseNotes/changelog-classic.html
+		</sparkle:releaseNotesLink>
+            <pubDate>Mon Dec  7 11:18:03 -03 2026</pubDate>
+            <enclosure url="https://download.ag-projects.com/Blink/MacOSX/Blink.dmg"
+                       sparkle:version="995"
+                       length="152668451"
+                       sparkle:shortVersionString="11.4.2"
+                       type="application/octet-stream"
+                       />
+         </item>
+         <item>
+            <title>Version 11.4.1</title>
+            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+		<sparkle:releaseNotesLink>
+			https://blink.sipthor.net/ReleaseNotes/changelog-classic.html
+		</sparkle:releaseNotesLink>
+            <pubDate>Mon Nov 23 19:28:56 -03 2026</pubDate>
+            <enclosure url="https://download.ag-projects.com/Blink/MacOSX/Blink.dmg"
+                       sparkle:version="994"
+                       length="152668273"
+                       sparkle:shortVersionString="11.4.1"
+                       type="application/octet-stream"
+                       />
+         </item>
+         <item>
             <title>Version 11.4.0</title>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
 		<sparkle:releaseNotesLink>
