@@ -3005,8 +3005,19 @@ class SMSWindowManagerClass(NSObject):
             # Content-Encoding, so this stays correct either way.
             if (raw_response.headers.get('Content-Encoding') or '').lower() == 'gzip':
                 raw = gzip.decompress(raw)
-            raw_data = raw.decode().replace('\\/', '/')
-            json_data = json.loads(raw_data)
+            raw_data = raw.decode(errors='replace').replace('\\/', '/')
+            try:
+                json_data = json.loads(raw_data)
+            except ValueError:
+                # Say what came back instead of only the parser's complaint:
+                # an HTML page here means the URL is answered by something
+                # other than the journal (a proxy, a web root, a login page).
+                content_type = raw_response.headers.get('Content-Type') or '?'
+                title = re.search(r'<title[^>]*>(.*?)</title>', raw_data, re.I | re.S)
+                detail = ('title %r' % title.group(1).strip()[:80]) if title else repr(raw_data[:80])
+                BlinkLogger().log_error('Journal response from %s is not JSON: HTTP %s, %d bytes of %s, %s'
+                                        % (url, raw_response.status, len(raw), content_type, detail))
+                return None, 'error'
             try:
                 self._journal_remaining = int(raw_response.headers.get('X-Sylk-Journal-Remaining'))
             except (TypeError, ValueError):
@@ -5231,12 +5242,32 @@ class SMSWindowManagerClass(NSObject):
             BlinkLogger().log_debug('Cannot parse a received public key: %s' % e)
             return None, None
         try:
-            names = [str(uid).strip() for uid in key.userids]
+            names = [self._describe_userid(uid) for uid in key.userids]
             names = [name for name in names if name] or ['(no user id)']
             key_id = str(key.fingerprint).replace(' ', '')[-16:]
         except Exception:
             return None, None
         return names, key_id
+
+    @staticmethod
+    def _describe_userid(uid):
+        """'Name (comment) <email>' for a PGPUID.
+
+        str() on a pgpy PGPUID is the object repr ('<PGPUID [UserID][date]
+        at 0x...>'), which names nobody -- so the address check below never
+        matched and every key was reported as misfiled.
+        """
+        if not getattr(uid, 'is_uid', True):
+            return '(photo id)'
+        name = (getattr(uid, 'name', '') or '').strip()
+        comment = (getattr(uid, 'comment', '') or '').strip()
+        email = (getattr(uid, 'email', '') or '').strip()
+        parts = [name] if name else []
+        if comment:
+            parts.append('(%s)' % comment)
+        if email:
+            parts.append('<%s>' % email)
+        return ' '.join(parts)
 
     @objc.python_method
     def _warn_if_key_mismatched(self, public_key, uri):
