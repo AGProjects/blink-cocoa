@@ -1034,7 +1034,14 @@ class DebugWindow(NSObject):
                 fmtps = [a.value.decode() for a in media.attributes if a.name == b'fmtp' and a.value.split(b' ', 1)[0] in payload_types]
                 if payload_types:
                     lines.append('%s Audio stereo: %s Opus fmtp %s' % (start, label, '; '.join(fmtps) or '(none: mono)'))
-            lines.append('%s Audio stereo: %s' % (start, 'the call is in stereo' if audio_stream.stereo_active else 'the call is in mono'))
+            from StereoCalls import stereo_received
+            if not audio_stream.stereo_active:
+                outcome = 'the call is in mono'
+            elif stereo_received(audio_stream):
+                outcome = 'the call is in stereo'
+            else:
+                outcome = 'we send stereo, the remote sends mono (no sprop-stereo=1)'
+            lines.append('%s Audio stereo: %s' % (start, outcome))
         except Exception as e:
             lines.append('%s Audio stereo: cannot tell (%s)' % (start, e))
         return ''.join(line + '\n' for line in lines)

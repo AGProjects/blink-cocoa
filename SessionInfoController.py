@@ -368,7 +368,8 @@ class SessionInfoController(NSObject):
                     codec = codec + " %0.fkHz" % sample_rate
                 except TypeError:
                     pass
-                if getattr(self.audio_stream.stream, 'stereo_active', False):      # a stereo call (StereoCalls.py)
+                from StereoCalls import stereo_received
+                if stereo_received(self.audio_stream.stream):      # a stereo call both ways (StereoCalls.py)
                     codec = codec + " " + NSLocalizedString("Stereo", "Label")
 
                 self.audio_codec.setStringValue_(codec)

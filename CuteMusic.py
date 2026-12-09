@@ -45,6 +45,7 @@ from sipsimple.configuration.settings import SIPSimpleSettings
 from zope.interface import implementer
 
 from BlinkLogger import BlinkLogger
+from StereoCalls import StereoCalls
 from resources import ApplicationData
 from util import run_in_gui_thread
 from Foundation import NSLocalizedString
@@ -509,7 +510,7 @@ class CuteMusicLink(object, metaclass=Singleton):
         busy = bool(getattr(NSApp.delegate().contactsWindowController, 'has_audio', False))
         if selected(settings) and before is None:
             before = {'enable_aec': bool(settings.audio.enable_aec), 'sample_rate': int(settings.audio.sample_rate),
-                      'stereo': bool(getattr(settings.audio, 'stereo', False))}
+                      'stereo': StereoCalls().baseline(getattr(settings.audio, 'stereo', False))}     # not a stereo call's
             try:
                 with open(path, 'w') as file:
                     json.dump(before, file)
@@ -528,7 +529,9 @@ class CuteMusicLink(object, metaclass=Singleton):
             settings.audio.enable_aec = bool(before.get('enable_aec', True))
             settings.audio.echo_canceller.enabled = settings.audio.enable_aec
             if hasattr(settings.audio, 'stereo'):
-                settings.audio.stereo = bool(before.get('stereo', False))
+                # mono, as it is without music mode and stereo calls (a 'stereo' kept before may be a stereo call's, by
+                # an older Blink); under a stereo call it stays in stereo, put back in mono after it (StereoCalls.py)
+                settings.audio.stereo = StereoCalls().adopt()
             self._set_sample_rate(settings, int(before.get('sample_rate') or settings.audio.sample_rate), busy)
             settings.save()
             try:

@@ -15,7 +15,7 @@ rings, so that it is answered in stereo; the stream moves to the stereo mixer wh
 when no other audio call is in progress: making the mixer again under a call in progress would take its audio away.
 """
 
-__all__ = ['StereoCalls', 'stereo_available', 'stereo_sdk_available']
+__all__ = ['StereoCalls', 'stereo_available', 'stereo_sdk_available', 'stereo_received']
 
 from application.notification import IObserver, NotificationCenter
 from application.python.types import Singleton
@@ -34,6 +34,30 @@ def stereo_sdk_available():
 def stereo_available():
     """Whether stereo calls are offered: enabled in the preferences, and an SDK that has stereo audio."""
     return stereo_sdk_available() and bool(getattr(SIPSimpleSettings().audio, 'enable_stereo', False))
+
+
+def stereo_received(stream):
+    """Whether a stereo call (stream.stereo_active) also gets stereo back: sprop-stereo=1 in the peer's Opus fmtp
+    (RFC 7587). stereo_active only says the peer takes stereo (its stereo=1); a peer that sends mono -- or demotes
+    to mono in a re-INVITE -- keeps stereo=1 and drops sprop-stereo, so that is what the stereo symbol goes by."""
+    if not getattr(stream, 'stereo_active', False):
+        return False
+    try:
+        media = stream.session._invitation.sdp.active_remote.media[stream.index]
+    except Exception:
+        return False
+    payload_types = set()
+    for attribute in media.attributes:
+        if attribute.name == b'rtpmap':
+            payload_type, _, encoding = attribute.value.partition(b' ')
+            if encoding.strip().lower().startswith(b'opus/'):
+                payload_types.add(payload_type.strip())
+    for attribute in media.attributes:
+        if attribute.name == b'fmtp' and attribute.value.split(b' ', 1)[0] in payload_types:
+            parameters = attribute.value.partition(b' ')[2]
+            if any(parameter.strip().lower() == b'sprop-stereo=1' for parameter in parameters.split(b';')):
+                return True
+    return False
 
 
 @implementer(IObserver)
@@ -56,6 +80,35 @@ class StereoCalls(object, metaclass=Singleton):
         self._engaged = True
         BlinkLogger().log_info('Stereo call: the audio in stereo (Opus stereo, no echo cancellation)')
         return self.MIXER_DELAY
+
+    def baseline(self, stereo):
+        """The SDK's stereo as it is without the stereo calls: mono when it was put in stereo here. For AG CuteMusic's
+        music mode, which keeps the settings before it to put them back (CuteMusic.py)."""
+        return False if self._engaged else bool(stereo)
+
+    def adopt(self):
+        """Music mode ended (AG CuteMusic's mixer no longer the input): with stereo calls left, the SDK stays in stereo
+        and is put back in mono here after the last one. Whether there are stereo calls left."""
+        if not self._calls:
+            return False
+        self._engaged = True
+        return True
+
+    @staticmethod
+    def reset_stale():
+        """At start: no stereo call yet, so a stereo left on (a stereo call or music mode that ended without putting it
+        back) is put back in mono, unless AG CuteMusic's mixer is the input (its music mode keeps stereo)."""
+        if not stereo_sdk_available():
+            return
+        settings = SIPSimpleSettings()
+        if not settings.audio.stereo:
+            return
+        from CuteMusic import selected
+        if selected(settings):
+            return
+        settings.audio.stereo = False
+        settings.save()
+        BlinkLogger().log_info('Stereo audio left on with no stereo call: the audio in mono again')
 
     def _add(self, call, *names):
         if call in self._calls:

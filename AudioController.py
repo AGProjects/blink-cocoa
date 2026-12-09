@@ -708,7 +708,8 @@ class AudioController(MediaStream):
     @objc.python_method
     def setAudioStatusWithStereoSymbol(self, text):
         """The codec status, with the stereo symbol after it in a stereo call (StereoCalls.py)."""
-        stereo = getattr(self.stream, 'stereo_active', False)
+        from StereoCalls import stereo_received
+        stereo = stereo_received(self.stream)
         self.audioStatus.setToolTip_(NSLocalizedString("Stereo call (Opus stereo, no echo cancellation)", "Tooltip") if stereo else None)
         image = NSImage.imageWithSystemSymbolName_accessibilityDescription_('hifispeaker.2', NSLocalizedString("Stereo", "Label")) if stereo else None
         if image is None:

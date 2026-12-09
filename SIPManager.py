@@ -580,7 +580,8 @@ class SIPManager(object, metaclass=Singleton):
         BlinkLogger().log_info("Configured audio codecs: %s" % settings.rtp.audio_codec_list)
 
         # stereo calls (StereoCalls.py): an SDK with stereo audio (audio.stereo), and Opus
-        from StereoCalls import stereo_sdk_available
+        from StereoCalls import StereoCalls, stereo_sdk_available
+        StereoCalls.reset_stale()
         if not stereo_sdk_available():
             BlinkLogger().log_info("Stereo audio: not supported by this SDK")
         elif b'opus' not in self.available_codecs:
