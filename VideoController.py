@@ -285,6 +285,23 @@ class VideoController(MediaStream):
             self.videoWindowController.show()
 
     @objc.python_method
+    def raiseVideoWindow(self):
+        """Bring the video window back in front: out of the Dock, from behind
+        other windows, or shown again when it was hidden."""
+        controller = self.videoWindowController
+        if not controller or controller.closed or controller.will_close:
+            return
+        window = controller.window()
+        if window is None or not (window.isVisible() or window.isMiniaturized()):
+            controller.show()
+            window = controller.window()
+            if window is None:
+                return
+        if window.isMiniaturized():
+            window.deminiaturize_(None)
+        window.makeKeyAndOrderFront_(None)
+
+    @objc.python_method
     def hideVideoWindow(self):
         if self.videoWindowController:
             if self.videoWindowController.window():

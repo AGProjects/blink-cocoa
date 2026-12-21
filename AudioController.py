@@ -1212,6 +1212,19 @@ class AudioController(MediaStream):
                         item.setTitle_(NSLocalizedString("Add video", "Menu item"))
                         item.setEnabled_(self.sessionController.canProposeMediaStreamChanges() or self.sessionController.canStartSession())
 
+            # Show video: the window may be minimized or lost behind others.
+            # Added here, the menu comes from a nib in several languages.
+            show_item = menu.itemWithTag_(17)
+            if show_item is None:
+                show_item = menu.insertItemWithTitle_action_keyEquivalent_atIndex_(
+                    NSLocalizedString("Show video", "Menu item"), "userClickedSessionMenuItem:", "", menu.indexOfItemWithTag_(14))
+                show_item.setTag_(17)
+                show_item.setTarget_(self)
+            has_window = bool(video_stream and video_stream.status == STREAM_CONNECTED
+                              and self.sessionController.video_consumer == "standalone")
+            show_item.setHidden_(not has_window)
+            show_item.setEnabled_(has_window)
+
             d_item = menu.itemWithTag_(16) # detach video
             d_item.setEnabled_(video_stream and video_stream.status == STREAM_CONNECTED and self.sessionController.video_consumer == "audio")
             d_item.setHidden_(not(video_stream and self.sessionController.video_consumer == "audio"))
@@ -1265,6 +1278,10 @@ class AudioController(MediaStream):
                         self.sessionController.removeVideoFromSession()
                 else:
                     self.sessionController.removeVideoFromSession()
+        elif tag == 17: # show video
+            video_stream = self.sessionController.streamHandlerOfType("video")
+            if video_stream:
+                video_stream.raiseVideoWindow()
         elif tag == 16: # detach video
             self.sessionController.setVideoConsumer("standalone")
         elif tag == 20: # add to contacts
