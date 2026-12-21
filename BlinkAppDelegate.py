@@ -26,6 +26,7 @@ from AppKit import (NSAlertDefaultReturn,
                     NSWorkspaceWillSleepNotification,
                     NSWorkspaceDidWakeNotification)
 
+import ctypes
 import Foundation
 import LaunchServices
 import objc
@@ -64,6 +65,71 @@ import ChatWindowController
 
 from resources import ApplicationData
 from util import call_later, external_url_pattern, run_in_gui_thread, message_from_the_past
+
+
+def code_signature():
+    """What the running process is signed with, as a line for the log: the
+    certificate, the team, the signing identifier and whether it is valid."""
+    # Security.framework by hand: PyObjC's wrapper for it is not bundled
+    security = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/Security.framework/Security')
+    cf = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    pointer = ctypes.c_void_p
+    for library, name, restype, argtypes in (
+            (security, 'SecCodeCopySelf', ctypes.c_int32, [ctypes.c_uint32, ctypes.POINTER(pointer)]),
+            (security, 'SecCodeCheckValidity', ctypes.c_int32, [pointer, ctypes.c_uint32, pointer]),
+            (security, 'SecCodeCopySigningInformation', ctypes.c_int32, [pointer, ctypes.c_uint32, ctypes.POINTER(pointer)]),
+            (security, 'SecCertificateCopySubjectSummary', pointer, [pointer]),
+            (cf, 'CFDictionaryGetValue', pointer, [pointer, pointer]),
+            (cf, 'CFArrayGetCount', ctypes.c_long, [pointer]),
+            (cf, 'CFArrayGetValueAtIndex', pointer, [pointer, ctypes.c_long]),
+            (cf, 'CFRelease', None, [pointer])):
+        function = getattr(library, name)
+        function.restype = restype
+        function.argtypes = argtypes
+
+    signing_information, requirement_information = 1 << 1, 1 << 2       # kSecCS...
+    adhoc = 0x2                                                         # kSecCodeSignatureAdhoc
+    code, info = pointer(), pointer()
+    try:
+        status = security.SecCodeCopySelf(0, ctypes.byref(code))
+        if status:
+            raise RuntimeError('SecCodeCopySelf failed: %d' % status)
+        validity = security.SecCodeCheckValidity(code, 0, None)
+        status = security.SecCodeCopySigningInformation(code, signing_information | requirement_information, ctypes.byref(info))
+        if status:
+            raise RuntimeError('SecCodeCopySigningInformation failed: %d' % status)
+
+        def value(name):
+            return cf.CFDictionaryGetValue(info, pointer.in_dll(security, name))
+
+        def text(name):
+            address = value(name)
+            return str(objc.objc_object(c_void_p=address)) if address else None
+
+        identifier = text('kSecCodeInfoIdentifier')
+        if identifier is None:
+            return 'not signed'
+        flags = value('kSecCodeInfoFlags')
+        flags = int(objc.objc_object(c_void_p=flags)) if flags else 0
+        certificates = value('kSecCodeInfoCertificates')
+        signer = None
+        if certificates and cf.CFArrayGetCount(certificates):
+            summary = security.SecCertificateCopySubjectSummary(cf.CFArrayGetValueAtIndex(certificates, 0))
+            if summary:
+                signer = str(objc.objc_object(c_void_p=summary))
+                cf.CFRelease(summary)
+        if signer is None:
+            signer = 'ad hoc, no certificate' if flags & adhoc else 'unknown certificate'
+        entitlements = value('kSecCodeInfoEntitlementsDict')
+        debuggable = bool(entitlements and objc.objc_object(c_void_p=entitlements).get('com.apple.security.get-task-allow'))
+        return '%s, team %s, identifier %s, %s%s' % (
+            signer, text('kSecCodeInfoTeamIdentifier') or 'none', identifier,
+            'valid' if validity == 0 else 'NOT valid (%d)' % validity,
+            ', debuggable (get-task-allow)' if debuggable else '')
+    finally:
+        for reference in (info, code):
+            if reference:
+                cf.CFRelease(reference)
 
 
 def fourcharToInt(fourCharCode):
@@ -644,6 +710,30 @@ class BlinkAppDelegate(NSObject):
             return False
 
     @objc.python_method
+    def _reportCodeSignature(self):
+        """Say what the running application is signed with.
+
+        macOS keeps the privacy permissions (Screen Recording, camera...) by
+        bundle identifier AND signature: a build signed with another
+        certificate is refused what the installed copy was granted, while
+        System Settings shows Blink as allowed.
+        """
+        try:
+            signature = code_signature()
+        except Exception as e:
+            BlinkLogger().log_info('Code signature: cannot be read: %s' % e)
+        else:
+            BlinkLogger().log_info('Code signature: %s' % signature)
+        try:
+            # only asks, it never prompts
+            from Quartz import CGPreflightScreenCaptureAccess
+            granted = bool(CGPreflightScreenCaptureAccess())
+        except Exception as e:
+            BlinkLogger().log_debug('Cannot read the Screen Recording permission: %s' % e)
+        else:
+            BlinkLogger().log_info('Screen Recording permission: %s' % ('granted' if granted else 'not granted to this build'))
+
+    @objc.python_method
     def _reportBundleIdentity(self):
         """Say which copy of Blink is running, and whether it is the only one.
 
@@ -662,6 +752,8 @@ class BlinkAppDelegate(NSObject):
         except Exception as e:
             BlinkLogger().log_debug('Cannot read the bundle identity: %s' % e)
             return
+
+        self._reportCodeSignature()
 
         if not identifier:
             return
