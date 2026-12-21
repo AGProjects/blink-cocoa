@@ -1441,6 +1441,7 @@ class VideoroomWindowController(NSObject):
         self.updateCameraButton()
         self.updateMixerButton()
         self.updateScreenState(initial=True)
+        self._setSharingBar(self.title)
         self.setStatus(_t("Connecting…"))
         return self
 
@@ -1574,6 +1575,7 @@ class VideoroomWindowController(NSObject):
         if self.closing:
             return
         self.closing = True
+        self._setSharingBar(None)
         for timer in (self.idle_timer, self.clock, self.pause_timer, self.meter_timer):
             if timer is not None:
                 timer.invalidate()
@@ -2263,6 +2265,15 @@ class VideoroomWindowController(NSObject):
         device, self.device_before_screen = self.device_before_screen or 'system_default', None
         BlinkLogger().log_info('[screen sharing] %s: sharing stopped, the camera %s is back' % (self.session.room, device))
         select_video_device(device)
+
+    @objc.python_method
+    def _setSharingBar(self, title):
+        """The bar with Stop Sharing on the shared display: our window is minimized meanwhile."""
+        try:
+            from ScreenPointerController import ScreenPointerManager
+        except ImportError:
+            return
+        ScreenPointerManager().set_room(self, title)
 
     def userClickedStopScreenButton_(self, sender):
         self.stopSharingScreen()

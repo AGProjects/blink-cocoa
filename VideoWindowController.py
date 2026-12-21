@@ -275,13 +275,14 @@ from BlinkLogger import BlinkLogger
 
 try:
     import ScreenPointer
-    from ScreenPointerController import ScreenPointerManager, PointerEchoView, CAMERA_RESOLUTIONS, can_resize_encoder
+    from ScreenPointerController import ScreenPointerManager, PointerEchoView, CAMERA_RESOLUTIONS, can_resize_encoder, screen_choices
 except ImportError:     # the remote pointer is not part of every target
     ScreenPointer = None
     ScreenPointerManager = None
     PointerEchoView = None
     CAMERA_RESOLUTIONS = []
     can_resize_encoder = lambda: False
+    screen_choices = lambda: []
 
 # How long the viewer's green "the peer drew it" ring stays up.
 POINTER_ECHO_SECONDS = 0.9
@@ -1752,6 +1753,7 @@ class VideoWindowController(NSWindowController):
 
     holdButton = objc.IBOutlet()
     cameraButton = None
+    screenButton = None
     pointerButton = None
     pointer_mode = False
     pointerEchoView = None
@@ -1797,6 +1799,7 @@ class VideoWindowController(NSWindowController):
     must_hide_after_exit_full_screen = False
     must_minimize_after_exit_full_screen = False
     sharing_my_screen = False
+    minimized_for_screen = False
     will_close = False
     
     def __new__(cls, *args, **kwargs):
@@ -1847,29 +1850,44 @@ class VideoWindowController(NSWindowController):
             # from its corner when the first real frame reports it.
             self.myVideoView.aspect_ratio = None
         self._minimizeIfSharingScreen()
+        self.updateScreenButton()
 
     @objc.python_method
     def _minimizeIfSharingScreen(self):
         # Starting to share my screen: get the call window out of the way
         # of what is being shared. Only on the switch to the screen, not
         # while it stays on it, and not for a call that started on it.
+        # Back when the sharing ends, if it was minimized here.
         try:
             on_screen = ScreenPointer is not None and ScreenPointer.is_screen_device(SIPApplication.video_device.real_name)
         except Exception:
             on_screen = False
         was_on_screen, self.sharing_my_screen = self.sharing_my_screen, on_screen
+        if was_on_screen and not on_screen:
+            self._restoreAfterSharingScreen()
         if not on_screen or was_on_screen:
             return
         if self.closed or self.will_close or self.window() is None or not self.window().isVisible():
             return
         if self.streamController is None or self.streamController.ended:
             return
+        self.minimized_for_screen = not self.window().isMiniaturized()
         if self.full_screen or self.full_screen_in_progress or self._windowIsFullScreen():
             self.must_minimize_after_exit_full_screen = True
             self.goToWindowMode()
         else:
             self.window().miniaturize_(None)
 
+    @objc.python_method
+    def _restoreAfterSharingScreen(self):
+        minimized, self.minimized_for_screen = self.minimized_for_screen, False
+        self.must_minimize_after_exit_full_screen = False
+        if not minimized or self.closed or self.will_close or self.window() is None:
+            return
+        if self.streamController is None or self.streamController.ended:
+            return
+        if self.window().isMiniaturized():
+            self.window().deminiaturize_(None)
 
     @property
     def media_received(self):
@@ -1886,6 +1904,7 @@ class VideoWindowController(NSWindowController):
     def _NH_BlinkScreenPointerDidChange(self, sender, data):
         if sender is self._pointerSession():
             self.updatePointerButton()
+            self.updateScreenButton()
 
     @objc.python_method
     def _NH_BlinkScreenPointerGotAck(self, sender, data):
@@ -1916,6 +1935,87 @@ class VideoWindowController(NSWindowController):
             return
         if ScreenPointerManager().send_screen_request(session):
             self.showToast(NSLocalizedString("Asked %s to share the screen", "Label") % self.title)
+
+    @objc.python_method
+    def sharingMyScreen(self):
+        try:
+            return ScreenPointer is not None and ScreenPointer.is_screen_device(SIPApplication.video_device.real_name)
+        except AttributeError:
+            return False
+
+    @objc.python_method
+    def updateScreenButton(self):
+        if self.screenButton is None:
+            return
+        if self.sharingMyScreen():
+            self.screenButton.configure('rectangle.on.rectangle', NSLocalizedString("Sharing", "Video call bar"),
+                                        tint=NSColor.systemGreenColor())
+        else:
+            self.screenButton.configure('rectangle.on.rectangle', NSLocalizedString("Screen", "Video call bar"))
+
+    @objc.IBAction
+    def userClickedScreenButton_(self, sender):
+        """The screen segment's menu: share ours or stop, ask for the remote one."""
+        if ScreenPointerManager is None:
+            return
+        manager = ScreenPointerManager()
+        session = self._pointerSession()
+        connected = bool(self.flipped and session is not None and self.streamController is not None
+                         and self.streamController.stream is not None)
+        sharing = self.sharingMyScreen()
+        menu = NSMenu.alloc().init()
+        menu.setAutoenablesItems_(False)
+
+        def add(title, action, enabled=True):
+            item = menu.addItemWithTitle_action_keyEquivalent_(title, action, '')
+            item.setTarget_(self)
+            item.setEnabled_(bool(enabled))
+            return item
+
+        if sharing:
+            add(NSLocalizedString("Stop Sharing My Screen", "Menu item"), 'userClickedStopSharingScreen:')
+        choices = screen_choices()
+        if len(choices) > 1:
+            current = SIPApplication.video_device.real_name if sharing else None
+            for device, name in choices:
+                item = add(NSLocalizedString("Share %s", "Menu item") % (name or device),
+                           'userSelectedScreenToShare:', enabled=connected)
+                item.setRepresentedObject_(device)
+                item.setState_(NSOnState if device == current else NSOffState)
+        elif not sharing:
+            item = add(NSLocalizedString("Share My Screen", "Menu item"), 'userSelectedScreenToShare:',
+                       enabled=connected and bool(choices))
+            item.setRepresentedObject_(choices[0][0] if choices else None)
+
+        if session is not None and manager.supports_screen_request(session):
+            pending = manager.screen_request_pending(session)
+            menu.addItem_(NSMenuItem.separatorItem())
+            add(NSLocalizedString("Requesting Screen\u2026", "Menu item") if pending
+                else NSLocalizedString("Request Remote Screen", "Menu item"),
+                'userClickedRequestScreen:',
+                enabled=connected and not pending and not sharing and manager.can_request_screen(session))
+        self._popUpSegmentMenu(menu, sender)
+
+    @objc.python_method
+    def _popUpSegmentMenu(self, menu, segment):
+        # Under the segment; AppKit moves it up if that would leave the screen.
+        bounds = segment.bounds()
+        below = bounds.size.height if segment.isFlipped() else 0.0
+        menu.popUpMenuPositioningItem_atLocation_inView_(None, NSMakePoint(0.0, below), segment)
+
+    @objc.IBAction
+    def userSelectedScreenToShare_(self, sender):
+        session = self._pointerSession()
+        device = sender.representedObject()
+        if ScreenPointerManager is None or session is None or device is None:
+            return
+        if not ScreenPointerManager().share_screen(session, str(device)):
+            self.showToast(NSLocalizedString("The screen cannot be shared", "Label"))
+
+    @objc.IBAction
+    def userClickedStopSharingScreen_(self, sender):
+        if ScreenPointerManager is not None:
+            ScreenPointerManager().stop_sharing()
 
     @objc.python_method
     def pointerAvailable(self):
@@ -2075,6 +2175,7 @@ class VideoWindowController(NSWindowController):
 
         self._buildCallBar()
         self.updatePointerButton()
+        self.updateScreenButton()
 
         self.hangupButton.setToolTip_(NSLocalizedString("Hangup", "Label"))
         self.chatButton.setToolTip_(NSLocalizedString("Chat", "Label"))
@@ -2117,10 +2218,12 @@ class VideoWindowController(NSWindowController):
 
     @objc.python_method
     def availableCameras(self):
-        """The cameras the user can pick, as the Devices menu lists them."""
+        """The cameras the user can pick, as the Devices menu lists them; the
+        screens are in the Screen segment's menu."""
         try:
             return [device for device in NSApp.delegate().video_devices
-                    if device not in (None, 'system_default')]
+                    if device not in (None, 'system_default')
+                    and not (ScreenPointer is not None and ScreenPointer.is_screen_device(device))]
         except Exception:
             return []
 
@@ -2153,14 +2256,6 @@ class VideoWindowController(NSWindowController):
             enabled=connected, state=NSOnState if self.video_swapped else NSOffState)
         add(NSLocalizedString("Stop Video", "Menu item"), 'removeVideo:',
             enabled=self.sessionController is not None)
-        session = self._pointerSession()
-        if ScreenPointerManager is not None and session is not None:
-            manager = ScreenPointerManager()
-            pending = manager.screen_request_pending(session)
-            if pending or manager.can_request_screen(session):
-                add(NSLocalizedString("Requesting Screen\u2026", "Menu item") if pending
-                    else NSLocalizedString("Request Screen", "Menu item"),
-                    'userClickedRequestScreen:', enabled=connected and not pending)
 
         ratios = [ratio for ratio in self.valid_aspect_ratios if ratio is not None]
         aspect_item = add(NSLocalizedString("Aspect Ratio", "Menu item"), None,
@@ -2209,10 +2304,7 @@ class VideoWindowController(NSWindowController):
                        state=NSOnState if camera == current else NSOffState)
             item.setRepresentedObject_(camera)
 
-        # Under the segment; AppKit moves it up if that would leave the screen.
-        bounds = sender.bounds()
-        below = bounds.size.height if sender.isFlipped() else 0.0
-        menu.popUpMenuPositioningItem_atLocation_inView_(None, NSMakePoint(0.0, below), sender)
+        self._popUpSegmentMenu(menu, sender)
 
     @objc.IBAction
     def userSelectedResolution_(self, sender):
@@ -2312,6 +2404,9 @@ class VideoWindowController(NSWindowController):
                                 'userClickedCameraButton:')
         self.cameraButton.setToolTip_(NSLocalizedString("Video and camera", "Label"))
         if ScreenPointerManager is not None:
+            self.screenButton = add('rectangle.on.rectangle', NSLocalizedString("Screen", "Video call bar"),
+                                    'userClickedScreenButton:')
+            self.screenButton.setToolTip_(NSLocalizedString("Share my screen or request the remote one", "Label"))
             # Only while the peer shares a screen it can draw our pointer on;
             # updatePointerButton() shows it.
             self.pointerButton = add('hand.point.up.left.fill', NSLocalizedString("Pointer", "Video call bar"),
@@ -3948,7 +4043,7 @@ class VideoWindowController(NSWindowController):
             for btn in (self.fullScreenButton,
                         self.hangupButton, self.chatButton,
                         self.infoButton, self.muteButton,
-                        self.cameraButton, self.screenshotButton,
+                        self.cameraButton, self.screenButton, self.screenshotButton,
                         self.recordButton):
                 if btn is not None:
                     btn.setHidden_(False)

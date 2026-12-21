@@ -18,7 +18,9 @@ Wire format and geometry are in ScreenPointer.py. This module:
   * keeps the encoder of the calls going on at the size of what is sent,
     without renegotiating (VideoStream.set_encoder_size): the screen at
     SCREEN_RESOLUTION, a camera at the resolution picked in the video
-    window's Resolution menu.
+    window's Resolution menu;
+  * keeps a bar with a Stop Sharing button on the shared display for as long
+    as the screen goes out in a call or a video room (ScreenSharingBar).
 
 Per-call state lives here, keyed by the sipsimple Session, not in the video
 window, so it survives the window being closed and reopened mid-call.
@@ -32,17 +34,27 @@ from AppKit import (NSAlert,
                     NSAlertFirstButtonReturn,
                     NSApp,
                     NSBackingStoreBuffered,
+                    NSButton,
                     NSColor,
+                    NSFont,
+                    NSFontAttributeName,
+                    NSForegroundColorAttributeName,
+                    NSLineBreakByTruncatingTail,
+                    NSPanel,
                     NSScreen,
                     NSScreenSaverWindowLevel,
+                    NSStatusWindowLevel,
+                    NSTextField,
                     NSView,
                     NSWindow,
                     NSWindowCollectionBehaviorCanJoinAllSpaces,
                     NSWindowCollectionBehaviorFullScreenAuxiliary,
                     NSWindowCollectionBehaviorIgnoresCycle,
                     NSWindowCollectionBehaviorStationary,
-                    NSWindowStyleMaskBorderless)
-from Foundation import NSBezierPath, NSLocalizedString, NSMakeRect, NSProcessInfo
+                    NSWindowSharingNone,
+                    NSWindowStyleMaskBorderless,
+                    NSWindowStyleMaskNonactivatingPanel)
+from Foundation import NSBezierPath, NSLocalizedString, NSMakePoint, NSMakeRect, NSObject, NSProcessInfo, NSString
 from Quartz import (CABasicAnimation,
                     CACurrentMediaTime,
                     CAAnimationGroup,
@@ -66,6 +78,7 @@ from sipsimple.core import Engine
 from sipsimple.threading import run_in_thread
 from zope.interface import implementer
 
+import objc
 import time
 
 import ScreenPointer
@@ -74,7 +87,7 @@ from util import call_later, checkValidPhoneNumber, run_in_gui_thread
 
 
 __all__ = ['ScreenPointerManager', 'PointerEchoView', 'select_video_device',
-           'CAMERA_RESOLUTIONS', 'can_resize_encoder']
+           'screen_choices', 'CAMERA_RESOLUTIONS', 'can_resize_encoder']
 
 
 MARKER_RADIUS = 26.0
@@ -182,6 +195,20 @@ def _screen_devices():
         return []
     return sorted((device for device in devices if ScreenPointer.is_screen_device(device)),
                   key=ScreenPointer.screen_index)
+
+
+def screen_choices():
+    """[(device, display name or None)] of the displays that can be shared,
+    the main one first."""
+    choices = []
+    for device in _screen_devices():
+        screen = _screen_for_index(ScreenPointer.screen_index(device))
+        try:
+            name = screen.localizedName() if screen is not None else None
+        except Exception:
+            name = None
+        choices.append((device, name))
+    return choices
 
 
 def _capture_letterboxes():
@@ -342,6 +369,184 @@ class PointerOverlay(object):
             self.window.orderOut_(None)
 
 
+# The bar shown while the screen is shared.
+SHARING_BAR_HEIGHT = 40.0
+SHARING_BAR_PADDING = 14.0
+SHARING_BAR_GAP = 12.0
+SHARING_BAR_DOT = 10.0
+SHARING_BAR_TOP = 8.0           # under the menu bar
+SHARING_BAR_MAX_LABEL_W = 460.0
+SHARING_BAR_STOP_TIMEOUT = 8.0  # the button is offered again after this
+
+
+class ScreenSharingBarView(NSView):
+    def drawRect_(self, rect):
+        bounds = self.bounds()
+        NSColor.colorWithCalibratedWhite_alpha_(0.11, 0.96).set()
+        NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bounds, 10.0, 10.0).fill()
+        NSColor.systemRedColor().set()
+        NSBezierPath.bezierPathWithOvalInRect_(
+            NSMakeRect(SHARING_BAR_PADDING, (bounds.size.height - SHARING_BAR_DOT) / 2.0,
+                       SHARING_BAR_DOT, SHARING_BAR_DOT)).fill()
+
+    def mouseDownCanMoveWindow(self):
+        return True
+
+
+class ScreenSharingStopButton(NSButton):
+    """Drawn here: a stock button is greyed in a window that is never key."""
+
+    @objc.python_method
+    def attributes(self):
+        return {NSFontAttributeName: NSFont.boldSystemFontOfSize_(12.0),
+                NSForegroundColorAttributeName: NSColor.whiteColor()}
+
+    @objc.python_method
+    def textSize(self):
+        return NSString.stringWithString_(self.title()).sizeWithAttributes_(self.attributes())
+
+    def acceptsFirstMouse_(self, event):
+        return True     # Blink is usually not the active application here
+
+    def mouseDownCanMoveWindow(self):
+        return False
+
+    def drawRect_(self, rect):
+        bounds = self.bounds()
+        color = NSColor.systemRedColor() if self.isEnabled() else NSColor.grayColor()
+        color.set()
+        NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bounds, 6.0, 6.0).fill()
+        if self.isHighlighted():
+            NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.25).set()
+            NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bounds, 6.0, 6.0).fill()
+        size = self.textSize()
+        NSString.stringWithString_(self.title()).drawAtPoint_withAttributes_(
+            NSMakePoint((bounds.size.width - size.width) / 2.0, (bounds.size.height - size.height) / 2.0),
+            self.attributes())
+
+
+class ScreenSharingBar(NSObject):
+    """'You are sharing your screen with X  [Stop Sharing]', above everything
+    on the shared display, on every Space and over full screen applications.
+
+    The call window is minimized while the screen is shared and macOS 13 has
+    no sharing indicator of its own (macOS 14 brought one), so this is what
+    tells the user that the screen is visible, and how to stop. It can be
+    moved, not closed.
+    """
+    panel = None
+    label = None
+    button = None
+    callback = None
+    shown = None            # (text, screen frame) laid out for
+    generation = 0
+
+    @objc.python_method
+    def _build(self):
+        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, 300, SHARING_BAR_HEIGHT),
+            NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel, NSBackingStoreBuffered, False)
+        panel.setReleasedWhenClosed_(False)
+        panel.setOpaque_(False)
+        panel.setBackgroundColor_(NSColor.clearColor())
+        panel.setHasShadow_(True)
+        panel.setHidesOnDeactivate_(False)
+        panel.setCanHide_(False)        # Hide Blink must not hide it
+        panel.setMovableByWindowBackground_(True)
+        panel.setBecomesKeyOnlyIfNeeded_(True)
+        panel.setLevel_(NSStatusWindowLevel)
+        panel.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                     NSWindowCollectionBehaviorStationary |
+                                     NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                     NSWindowCollectionBehaviorIgnoresCycle)
+        # Kept out of the shared picture where macOS still honours this
+        panel.setSharingType_(NSWindowSharingNone)
+        view = ScreenSharingBarView.alloc().initWithFrame_(NSMakeRect(0, 0, 300, SHARING_BAR_HEIGHT))
+        panel.setContentView_(view)
+
+        label = NSTextField.labelWithString_('')
+        label.setFont_(NSFont.systemFontOfSize_(13.0))
+        label.setTextColor_(NSColor.whiteColor())
+        label.cell().setLineBreakMode_(NSLineBreakByTruncatingTail)
+        view.addSubview_(label)
+
+        button = ScreenSharingStopButton.alloc().initWithFrame_(NSMakeRect(0, 0, 100, 26))
+        button.setBordered_(False)
+        button.setTarget_(self)
+        button.setAction_('userClickedStop:')
+        view.addSubview_(button)
+        self.panel, self.label, self.button = panel, label, button
+
+    @objc.python_method
+    def show(self, screen, text, callback):
+        if self.panel is None:
+            self._build()
+        self.callback = callback
+        frame = screen.frame()
+        key = (text, (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height))
+        visible = self.panel.isVisible()
+        if visible and key == self.shown:
+            return
+        moved = not visible or self.shown is None or self.shown[1] != key[1]
+        self.shown = key
+        if not visible:
+            self._offerStop()
+        self.label.setStringValue_(text)
+        self._layout()
+        if moved:
+            # Under the menu bar, centred; else it stays where the user put it
+            area = screen.visibleFrame()
+            size = self.panel.frame().size
+            self.panel.setFrameOrigin_(NSMakePoint(
+                area.origin.x + (area.size.width - size.width) / 2.0,
+                area.origin.y + area.size.height - size.height - SHARING_BAR_TOP))
+        self.panel.orderFrontRegardless()
+
+    @objc.python_method
+    def _layout(self):
+        self.label.sizeToFit()
+        size = self.label.frame().size
+        label_w = min(size.width, SHARING_BAR_MAX_LABEL_W)
+        button_w = self.button.textSize().width + 24.0
+        x = SHARING_BAR_PADDING + SHARING_BAR_DOT + SHARING_BAR_GAP
+        self.label.setFrame_(NSMakeRect(x, (SHARING_BAR_HEIGHT - size.height) / 2.0, label_w, size.height))
+        x += label_w + SHARING_BAR_GAP
+        self.button.setFrame_(NSMakeRect(x, (SHARING_BAR_HEIGHT - 26.0) / 2.0, button_w, 26.0))
+        width = x + button_w + SHARING_BAR_PADDING / 2.0
+        origin = self.panel.frame().origin
+        self.panel.setFrame_display_(NSMakeRect(origin.x, origin.y, width, SHARING_BAR_HEIGHT), True)
+        self.panel.contentView().setNeedsDisplay_(True)
+        self.panel.invalidateShadow()
+
+    @objc.python_method
+    def _offerStop(self):
+        self.generation += 1
+        self.button.setTitle_(NSLocalizedString("Stop Sharing", "Button title"))
+        self.button.setEnabled_(True)
+
+    @objc.python_method
+    def _stopTimedOut(self, generation):
+        if generation == self.generation and self.panel.isVisible():
+            self._offerStop()
+            self._layout()
+
+    def userClickedStop_(self, sender):
+        # The capture closes in another thread: the bar goes when it did
+        self.generation += 1
+        self.button.setTitle_(NSLocalizedString("Stopping\u2026", "Button title"))
+        self.button.setEnabled_(False)
+        self._layout()
+        call_later(SHARING_BAR_STOP_TIMEOUT, self._stopTimedOut, self.generation)
+        if self.callback is not None:
+            self.callback()
+
+    @objc.python_method
+    def hide(self):
+        self.shown = None
+        if self.panel is not None and self.panel.isVisible():
+            self.panel.orderOut_(None)
+
+
 class PointerEchoView(NSView):
     """The viewer's confirmation: a green ring where the click the sharer
     acked landed. Laid over the remote video view, click-through."""
@@ -373,6 +578,8 @@ class ScreenPointerManager(object, metaclass=Singleton):
     def __init__(self):
         self.calls = {}
         self.overlay = None
+        self.sharing_bar = None
+        self.rooms = {}             # video room window -> room title
         self.resolution_before_screen = None    # str(settings.video.resolution) to put back
         # The last camera used: the screen shared in a call that did not
         # start on it is not remembered as the video device after the call.
@@ -394,6 +601,7 @@ class ScreenPointerManager(object, metaclass=Singleton):
             handler(notification.sender, notification.data)
         except Exception as e:
             BlinkLogger().log_error('[pointer] %s handler failed: %s' % (notification.name, e))
+        self.update_sharing_bar()
 
     # --- queries for the video window ------------------------------------------
 
@@ -403,14 +611,17 @@ class ScreenPointerManager(object, metaclass=Singleton):
         return bool(state is not None and state.peer_sharing and state.peer_capabilities
                     and ScreenPointer.CAP_POINTER in state.peer_capabilities)
 
+    def supports_screen_request(self, session):
+        """The peer advertised that it can be asked for its screen."""
+        state = self.calls.get(session)
+        capabilities = (state.peer_capabilities or []) if state is not None else []
+        return ScreenPointer.CAP_SCREEN_SHARING in capabilities and ScreenPointer.CAP_SCREEN_REQUEST in capabilities
+
     def can_request_screen(self, session):
         """The peer can send a screen and understands being asked, the call has
         video, and neither side is sharing already."""
         state = self.calls.get(session)
-        capabilities = (state.peer_capabilities or []) if state is not None else []
-        return bool(state is not None
-                    and ScreenPointer.CAP_SCREEN_SHARING in capabilities
-                    and ScreenPointer.CAP_SCREEN_REQUEST in capabilities
+        return bool(state is not None and self.supports_screen_request(session)
                     and session.state == 'connected' and _video_established(session)
                     and not state.peer_sharing and not state.sharing_signalled)
 
@@ -503,6 +714,91 @@ class ScreenPointerManager(object, metaclass=Singleton):
         self._capture_resolution_for(device, settings)
         settings.video.device = device
         settings.save()
+
+    def share_screen(self, session, device=None):
+        """Send the screen instead of the camera in a call with video."""
+        state = self.calls.get(session)
+        if state is None or session.state != 'connected' or not _video_established(session):
+            return False
+        devices = _screen_devices()
+        device = device or (devices[0] if devices else None)
+        if device not in devices:
+            return False
+        try:
+            if SIPApplication.video_device.real_name == device:
+                return True
+        except AttributeError:
+            return False
+        settings = SIPSimpleSettings()
+        if not ScreenPointer.is_screen_device(settings.video.device):
+            state.device_before_share = settings.video.device
+        state.awaiting_share = True
+        BlinkLogger().log_info('[screen sharing] switching video to %s' % device)
+        self.select_device(device)
+        return True
+
+    def stop_sharing(self):
+        """Back to the camera used before the screen, in every call and room."""
+        previous = next((state.device_before_share for state in self.calls.values()
+                         if state.device_before_share is not None), None)
+        for state in self.calls.values():
+            state.device_before_share = None
+            state.awaiting_share = False
+        device = self._camera_after_screen(previous)
+        BlinkLogger().log_info('[screen sharing] stopped by the user, video back to %s' % device)
+        self.select_device(device)
+
+    def _camera_after_screen(self, previous=None):
+        """Never the screen again: 'system_default' and a name that is gone
+        can resolve to it when there is no camera. None is no video device."""
+        try:
+            cameras = [device for device in Engine().video_devices
+                       if device not in (None, 'system_default') and not ScreenPointer.is_screen_device(device)]
+        except Exception:
+            cameras = []
+        for device in (previous, self.last_camera):
+            if device in cameras or (device == 'system_default' and cameras):
+                return device
+        return cameras[0] if cameras else None
+
+    # --- the bar shown while sharing ------------------------------------------------
+
+    def set_room(self, window, title):
+        """A video room window is open (title), or gone (None): the screen is
+        sent to the room when it is the video device."""
+        if title is None:
+            self.rooms.pop(window, None)
+        else:
+            self.rooms[window] = title
+        self.update_sharing_bar()
+
+    def update_sharing_bar(self):
+        try:
+            self._update_sharing_bar()
+        except Exception as e:
+            BlinkLogger().log_error('[screen sharing] cannot update the sharing bar: %s' % e)
+
+    def _update_sharing_bar(self):
+        index = _local_screen_index()
+        names = []
+        if index is not None:
+            names = [self._peer_name(session) for session in self.calls
+                     if session.state == 'connected' and _video_established(session)]
+            names += list(self.rooms.values())
+        if not names:
+            if self.sharing_bar is not None:
+                self.sharing_bar.hide()
+            return
+        if len(names) == 1:
+            text = NSLocalizedString("You are sharing your screen with %s", "Label") % names[0]
+        else:
+            text = NSLocalizedString("You are sharing your screen in %d calls", "Label") % len(names)
+        screen = _screen_for_index(index) or NSScreen.mainScreen()
+        if screen is None:
+            return
+        if self.sharing_bar is None:
+            self.sharing_bar = ScreenSharingBar.alloc().init()
+        self.sharing_bar.show(screen, text, self.stop_sharing)
 
     def _capture_resolution_for(self, device, settings):
         """Set the capture resolution for device (not saved): the screen's,
@@ -649,6 +945,7 @@ class ScreenPointerManager(object, metaclass=Singleton):
         for session, state in list(self.calls.items()):
             self._update_sharing(session)
             if on_screen:
+                state.awaiting_share = False
                 if (state.device_before_share is None and not state.started_on_screen
                         and self.last_camera is not None):
                     # Screen picked by hand: back to the camera after the call
@@ -795,7 +1092,7 @@ class ScreenPointerManager(object, metaclass=Singleton):
         alert = NSAlert.alloc().init()
         alert.setMessageText_(NSLocalizedString("Share your screen", "Window title"))
         alert.setInformativeText_(NSLocalizedString(
-            "%s would like to see your screen.\n\nIf you accept, everything on your screen, notifications and other applications included, becomes visible until you pick a camera again.", "Label") % self._peer_name(session))
+            "%s would like to see your screen.\n\nIf you accept, everything on your screen, notifications and other applications included, becomes visible until you click Stop Sharing in the bar at the top of the screen.", "Label") % self._peer_name(session))
         alert.addButtonWithTitle_(NSLocalizedString("Accept", "Button title"))
         alert.addButtonWithTitle_(NSLocalizedString("Reject", "Button title"))
         parent = self._prompt_window(session)
@@ -842,15 +1139,8 @@ class ScreenPointerManager(object, metaclass=Singleton):
         self._reply(session, 'request_accept', request_id)
         if state.sharing_signalled:
             return
-        devices = _screen_devices()
-        if not devices:
-            return
-        settings = SIPSimpleSettings()
-        if not ScreenPointer.is_screen_device(settings.video.device):
-            state.device_before_share = settings.video.device
-        state.awaiting_share = True
-        BlinkLogger().log_info('[screen-request] accepted, switching video to %s' % devices[0])
-        self.select_device(devices[0])
+        BlinkLogger().log_info('[screen-request] accepted the request of %s' % session.remote_identity.uri)
+        self.share_screen(session)
 
     def _NH_VideoDeviceDidStop(self, sender, data):
         # The screen capture ended outside Blink (the Stop of the menu bar's
