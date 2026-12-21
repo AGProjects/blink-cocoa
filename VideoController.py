@@ -680,6 +680,7 @@ class VideoController(MediaStream):
 
         self.changeStatus(STREAM_CONNECTED)
         self.sessionController.setVideoConsumer(self.sessionController.video_consumer)
+        NSApp.delegate().contactsWindowController.hideEmptyMessagesPane('video call started')
 
         self.startFrameTap()
 

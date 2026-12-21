@@ -1442,6 +1442,7 @@ class VideoroomWindowController(NSObject):
         self.updateMixerButton()
         self.updateScreenState(initial=True)
         self._setSharingBar(self.title)
+        NSApp.delegate().contactsWindowController.hideEmptyMessagesPane('video conference started')
         self.setStatus(_t("Connecting…"))
         return self
 

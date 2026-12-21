@@ -579,6 +579,7 @@ class ScreenPointerManager(object, metaclass=Singleton):
         self.calls = {}
         self.overlay = None
         self.sharing_bar = None
+        self.sharing_bar_on = False
         self.rooms = {}             # video room window -> room title
         self.resolution_before_screen = None    # str(settings.video.resolution) to put back
         # The last camera used: the screen shared in a call that did not
@@ -786,6 +787,7 @@ class ScreenPointerManager(object, metaclass=Singleton):
                      if session.state == 'connected' and _video_established(session)]
             names += list(self.rooms.values())
         if not names:
+            self.sharing_bar_on = False
             if self.sharing_bar is not None:
                 self.sharing_bar.hide()
             return
@@ -799,6 +801,9 @@ class ScreenPointerManager(object, metaclass=Singleton):
         if self.sharing_bar is None:
             self.sharing_bar = ScreenSharingBar.alloc().init()
         self.sharing_bar.show(screen, text, self.stop_sharing)
+        if not self.sharing_bar_on:
+            self.sharing_bar_on = True
+            NSApp.delegate().contactsWindowController.hideEmptyMessagesPane('screen sharing started')
 
     def _capture_resolution_for(self, device, settings):
         """Set the capture resolution for device (not saved): the screen's,

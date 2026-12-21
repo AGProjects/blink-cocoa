@@ -4851,6 +4851,19 @@ class ContactWindowController(NSWindowController):
         self.notifyMessagePaneVisibility()
 
     @objc.python_method
+    def hideEmptyMessagesPane(self, reason):
+        """Close the messages pane when it shows no conversation: with a video
+        or a shared screen starting it would only take up room. A pane with a
+        conversation in it stays."""
+        if not self._message_pane_visible:
+            return
+        pane = self.messagePaneController
+        if pane is not None and pane.selectedSessionController() is not None:
+            return
+        BlinkLogger().log_info('Messages pane without a conversation closed: %s' % reason)
+        self.hideMessagesPane()
+
+    @objc.python_method
     def growWindowForMessagePane(self, pane_width):
         """Make the window wide enough to hold the conversation.
 
