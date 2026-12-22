@@ -630,11 +630,24 @@ class SIPManager(object, metaclass=Singleton):
             BlinkLogger().log_info("Configured video codecs: %s" % ", ".join(video_codecs_print))
 
             BlinkLogger().log_info(u"Available video cameras: %s" % ", ".join(NSApp.delegate().video_devices))
-            if settings.video.device != "system_default" and settings.video.device != self._app.video_device.real_name and self._app.video_device.real_name != None:
+            BlinkLogger().log_info("Video device %s (setting %s), resolution %s" % (self._app.video_device.real_name, settings.video.device, settings.video.resolution))
+            try:
+                from ScreenPointerController import leave_screen_at_start
+            except ImportError:
+                left_screen = False
+            else:
+                left_screen = leave_screen_at_start()
+            if left_screen:
+                pass    # logged there; video_device still is the screen until the camera opens
+            elif settings.video.device != "system_default" and settings.video.device != self._app.video_device.real_name and self._app.video_device.real_name != None:
                 settings.video.device = self._app.video_device.real_name
                 BlinkLogger().log_info(u"Using video camera %s" % self._app.video_device.real_name)
             elif settings.video.device is None:
-                devices = list(device for device in self._app.engine.video_devices if device not in ('system_default', None))
+                try:
+                    from ScreenPointer import is_screen_device
+                except ImportError:
+                    is_screen_device = lambda device: False
+                devices = list(device for device in self._app.engine.video_devices if device not in ('system_default', None) and not is_screen_device(device))
                 if devices:
                     BlinkLogger().log_info("Switching video camera to %s" % devices[0])
                     settings.video.device = devices[0]

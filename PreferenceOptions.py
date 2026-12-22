@@ -205,7 +205,8 @@ class Option(HorizontalBoxView):
         try:
             self._store()
         except Exception as e:
-            NSRunAlertPanel(NSLocalizedString("Error", "Window title"), "Can't set option '%s'.\nError: %s"%(self.option,str(e.decode('utf-8'))), NSLocalizedString("OK", "Button title"), None, None)
+            BlinkLogger().log_error("Can't set option %s: %s" % (self.option, e))
+            NSRunAlertPanel(NSLocalizedString("Error", "Window title"), "Can't set option '%s'.\nError: %s"%(self.option, e), NSLocalizedString("OK", "Button title"), None, None)
             self.restore()
 
     @objc.python_method
@@ -1168,6 +1169,30 @@ class VideoResolutionOption(PopUpMenuOption):
         frame = self.popup.frame()
         frame.size.width = 220
         self.popup.setFrame_(frame)
+        self.note = makeLabel('')
+        self.note.setAlignment_(NSLeftTextAlignment)
+        self.note.setFrame_(NSMakeRect(0, 0, 300, 17))
+        self.addSubview_(self.note)
+
+    @objc.python_method
+    def get(self, default=None):
+        # The camera's, also while the screen is sent at its own size
+        try:
+            from ScreenPointerController import ScreenPointerManager
+        except ImportError:
+            return PopUpMenuOption.get(self, default)
+        return VideoResolution(ScreenPointerManager().camera_resolution())
+
+    @objc.python_method
+    def restore(self):
+        PopUpMenuOption.restore(self)
+        try:
+            from ScreenPointerController import screen_is_video_device
+            on_screen = screen_is_video_device()
+        except ImportError:
+            on_screen = False
+        self.note.setStringValue_(NSLocalizedString("Your screen is selected, this is for the camera", "Preferences text label")
+                                  if on_screen else '')
 
     @objc.python_method
     def _store(self):
@@ -1179,7 +1204,7 @@ class VideoResolutionOption(PopUpMenuOption):
         except ImportError:
             ScreenPointerManager = None
         if ScreenPointerManager is not None:
-            # Saves the settings itself; refused while the screen is shared
+            # Saves the settings itself; kept for later while the screen is shared
             if not ScreenPointerManager().set_camera_resolution(str(item)):
                 self.restore()
             return

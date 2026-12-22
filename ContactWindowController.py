@@ -9421,7 +9421,14 @@ class ContactWindowController(NSWindowController):
             SIPApplication.engine.refresh_sound_devices()
             SIPApplication.engine.refresh_video_devices()
 
-            settings.video.device = last_video_device or 'system_default'
+            video_device = last_video_device or 'system_default'
+            try:
+                from ScreenPointerController import device_after_wake
+            except ImportError:
+                pass
+            else:
+                video_device = device_after_wake(video_device)      # never the screen
+            settings.video.device = video_device
             settings.audio.input_device = last_audio_input_device or 'system_default'
             settings.audio.output_device = last_audio_output_device or 'system_default'
             settings.audio.alert_device = last_audio_alert_device or 'system_default'

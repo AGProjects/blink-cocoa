@@ -1372,6 +1372,9 @@ class PreferencesController(NSWindowController, object):
         # pjsip has actually rebuilt the local camera. Re-bind the
         # preferences-panel preview to it so the picture comes back, but
         # only while it is on screen: opening the Video section binds it.
+        resolution = self.settingViews.get('video.resolution')
+        if resolution is not None:
+            resolution.restore()        # its note tells when the screen is sent
         preview = getattr(self, '_video_preview_widget', None)
         if preview is None or not self._video_preview_visible():
             return

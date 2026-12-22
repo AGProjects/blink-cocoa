@@ -87,7 +87,8 @@ from util import call_later, checkValidPhoneNumber, run_in_gui_thread
 
 
 __all__ = ['ScreenPointerManager', 'PointerEchoView', 'select_video_device',
-           'screen_choices', 'CAMERA_RESOLUTIONS', 'can_resize_encoder']
+           'screen_choices', 'CAMERA_RESOLUTIONS', 'can_resize_encoder', 'screen_is_video_device',
+           'leave_screen_at_start', 'device_after_wake']
 
 
 MARKER_RADIUS = 26.0
@@ -126,7 +127,28 @@ def select_video_device(device):
     captured at SCREEN_RESOLUTION, a camera gets back the resolution it had
     before the screen. Devices > Video Camera and the video window's camera
     menu both come here."""
-    ScreenPointerManager().select_device(device)
+    manager = ScreenPointerManager()
+    manager.waiting_for_camera = False      # chosen by the user, None included
+    manager.select_device(device)
+
+
+def screen_is_video_device():
+    """My screen is what is sent at the moment, not a camera."""
+    return _local_screen_index() is not None
+
+
+def leave_screen_at_start():
+    """Blink never starts on the screen: it would be sent in the next video
+    call without anybody choosing it. True when the device was changed."""
+    return ScreenPointerManager().leave_screen('at start')
+
+
+def device_after_wake(device):
+    """The video device to open after the computer slept: device, or a camera
+    (None without one) when that was the screen."""
+    if not ScreenPointer.is_screen_device(device):
+        return device
+    return ScreenPointerManager().camera_for_screen(device, 'after wake')
 
 
 class _CallState(object):
@@ -582,6 +604,8 @@ class ScreenPointerManager(object, metaclass=Singleton):
         self.sharing_bar_on = False
         self.rooms = {}             # video room window -> room title
         self.resolution_before_screen = None    # str(settings.video.resolution) to put back
+        self.waiting_for_camera = False         # no video because there was only the screen
+        self.last_rescue = None                 # (camera, time) we left the screen for
         # The last camera used: the screen shared in a call that did not
         # start on it is not remembered as the video device after the call.
         try:
@@ -592,7 +616,8 @@ class ScreenPointerManager(object, metaclass=Singleton):
         self.notification_center = NotificationCenter()
         for name in ('SIPSessionDidStart', 'SIPSessionDidEnd', 'SIPSessionDidFail',
                      'SIPSessionGotMessage', 'MediaStreamDidStart', 'MediaStreamDidEnd',
-                     'VideoDeviceDidChangeCamera', 'VideoDeviceDidStop', 'SIPApplicationWillEnd'):
+                     'VideoDeviceDidChangeCamera', 'VideoDevicesDidChange', 'VideoDeviceDidStop',
+                     'SIPApplicationWillEnd'):
             self.notification_center.add_observer(self, name=name)
 
     @run_in_gui_thread
@@ -762,6 +787,54 @@ class ScreenPointerManager(object, metaclass=Singleton):
                 return device
         return cameras[0] if cameras else None
 
+    def camera_for_screen(self, device, when):
+        """The camera to use instead of the screen (device) nobody chose to
+        send, by name: 'system_default' can be the screen again. None, no
+        video, without a camera; the first one plugged in is then used."""
+        try:
+            available = list(Engine().video_devices)
+        except Exception:
+            available = []
+        cameras = sorted(name for name in available
+                         if name not in (None, 'system_default') and not ScreenPointer.is_screen_device(name)
+                         and 'colorbar' not in name.lower() and 'null' not in name.lower())
+        camera = self.last_camera if self.last_camera in cameras else (cameras[0] if cameras else None)
+        now = time.time()
+        if camera is not None and self.last_rescue is not None:
+            tried, at = self.last_rescue
+            if tried == camera and now - at < 15:
+                # It did not open and the device fell back to the screen
+                BlinkLogger().log_info('[video] camera %s cannot be opened' % camera)
+                camera = None
+        self.last_rescue = (camera, now) if camera is not None else None
+        self.waiting_for_camera = camera is None
+        BlinkLogger().log_info('[video] %s: the video device is %s and nobody chose to share it, using %s (available: %s)'
+                               % (when, device, camera or 'no video', ', '.join(str(name) for name in available) or 'none'))
+        return camera
+
+    def leave_screen(self, when):
+        try:
+            device = SIPApplication.video_device.real_name
+        except AttributeError:
+            return False
+        if not ScreenPointer.is_screen_device(device):
+            return False
+        self.select_device(self.camera_for_screen(device, when))
+        return True
+
+    def _NH_VideoDevicesDidChange(self, sender, data):
+        if not self.waiting_for_camera or SIPSimpleSettings().video.device is not None:
+            return
+        cameras = [name for name in data.new_devices
+                   if name not in (None, 'system_default') and not ScreenPointer.is_screen_device(name)
+                   and 'colorbar' not in name.lower() and 'null' not in name.lower()]
+        if not cameras:
+            return
+        camera = self.last_camera if self.last_camera in cameras else sorted(cameras)[0]
+        self.waiting_for_camera = False
+        BlinkLogger().log_info('[video] camera %s is available, using it' % camera)
+        self.select_device(camera)
+
     # --- the bar shown while sharing ------------------------------------------------
 
     def set_room(self, window, title):
@@ -829,15 +902,30 @@ class ScreenPointerManager(object, metaclass=Singleton):
 
     def set_camera_resolution(self, resolution):
         """Send the camera at another resolution (one of CAMERA_RESOLUTIONS),
-        in the calls going on too. Not while the screen is shared."""
-        if _local_screen_index() is not None:
-            return False
+        in the calls going on too. While the screen is shared it is kept for
+        when the camera is back. False when it is refused."""
+        settings = SIPSimpleSettings()
+        try:
+            device = SIPApplication.video_device.real_name
+        except AttributeError:
+            device = None
+        BlinkLogger().log_info('[video] camera resolution %s requested, it is %s (device %s, setting %s)'
+                               % (resolution, self.camera_resolution(), device, settings.video.device))
         for size, label, bitrate, level in CAMERA_RESOLUTIONS:
             if size == str(resolution):
                 break
         else:
+            BlinkLogger().log_info('[video] camera resolution %s refused: not one of %s'
+                                   % (resolution, ', '.join(entry[0] for entry in CAMERA_RESOLUTIONS)))
             return False
-        settings = SIPSimpleSettings()
+        if _local_screen_index() is not None:
+            # _capture_resolution_for() applies it with the next camera
+            self.resolution_before_screen = size
+            settings.video.max_bitrate = bitrate
+            settings.video.h264.level = level
+            settings.save()
+            BlinkLogger().log_info('[video] %s is being sent, not a camera: %s is kept for the camera' % (device, size))
+            return True
         settings.video.resolution = VideoResolution(size)
         settings.video.max_bitrate = bitrate
         settings.video.h264.level = level       # what new calls offer
@@ -845,6 +933,30 @@ class ScreenPointerManager(object, metaclass=Singleton):
         BlinkLogger().log_info('[video] camera resolution %s (%s, %.1f Mbps)' % (size, label, bitrate))
         self._resize_encoders()
         return True
+
+    def _log_capture(self, camera):
+        """What the camera really opened at: the SDK's port and, for a camera
+        of this Mac, the format AVFoundation runs it in."""
+        try:
+            if SIPApplication.video_device.producer is not camera or camera.closed or camera.real_name is None:
+                return
+            name = camera.real_name
+            asked = str(SIPSimpleSettings().video.resolution)
+            text = '[video] %s opened at %dx%d, asked for %s' % ((name,) + tuple(camera.framesize) + (asked,))
+        except Exception as e:
+            BlinkLogger().log_info('[video] cannot tell the size the camera opened at: %s' % e)
+            return
+        if not ScreenPointer.is_screen_device(name):
+            try:
+                from AVFoundation import AVCaptureDevice, AVMediaTypeVideo, CMVideoFormatDescriptionGetDimensions
+                for device in AVCaptureDevice.devicesWithMediaType_(AVMediaTypeVideo):
+                    if device.localizedName() == name:
+                        size = CMVideoFormatDescriptionGetDimensions(device.activeFormat().formatDescription())
+                        text += ', camera format %dx%d' % (size.width, size.height)
+                        break
+            except Exception as e:
+                text += ', camera format unknown (%s)' % e
+        BlinkLogger().log_info(text)
 
     @staticmethod
     def _encoder_target():
@@ -936,8 +1048,15 @@ class ScreenPointerManager(object, metaclass=Singleton):
         settings = SIPSimpleSettings()
         try:
             device = SIPApplication.video_device.real_name
+            chosen_name = SIPApplication.video_device.name
         except AttributeError:
-            device = None
+            device = chosen_name = None
+        if ScreenPointer.is_screen_device(device) and not ScreenPointer.is_screen_device(chosen_name):
+            # 'system_default' came down to the screen (no camera yet after
+            # wake, the camera unplugged): only the user puts the screen on.
+            self.leave_screen('device changed')
+            return
+        call_later(1.5, self._log_capture, data.new_camera)
         if self._capture_resolution_for(device, settings):
             settings.save()
             return
@@ -1176,7 +1295,7 @@ class ScreenPointerManager(object, metaclass=Singleton):
         if not ScreenPointer.is_screen_device(settings.video.device):
             return
         previous = next((state.device_before_share for state in self.calls.values()
-                         if state.device_before_share is not None), None)
+                         if state.device_before_share is not None), None) or self.last_camera
         if previous is not None:
             BlinkLogger().log_info('[screen-request] quitting while sharing, video device back to %s' % previous)
             self._capture_resolution_for(previous, settings)
