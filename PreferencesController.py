@@ -1162,7 +1162,7 @@ class PreferencesController(NSWindowController, object):
 
                     def _delayed_rebind():
                         p = getattr(self, '_video_preview_widget', None)
-                        if p is None:
+                        if p is None or not self._video_preview_visible():
                             return
                         try:
                             p.setProducer(
@@ -1352,11 +1352,28 @@ class PreferencesController(NSWindowController, object):
         self.updateRegistrationStatus()
 
     @objc.python_method
+    def _video_preview_visible(self):
+        """True while the Video section is what the panel is showing.
+
+        The preview widget outlives the panel, so its existence says nothing:
+        binding the camera to it while it is off screen leaves the camera LED
+        on with nothing visible to explain it.
+        """
+        window = self.window()
+        if window is None or not (window.isVisible() or window.isMiniaturized()):
+            return False
+        main_item = self.mainTabView.selectedTabViewItem()
+        section_item = self.generalTabView.selectedTabViewItem()
+        return (main_item is not None and main_item.identifier() == 'settings' and
+                section_item is not None and section_item.identifier() == 'video')
+
+    @objc.python_method
     def _NH_VideoDeviceDidChangeCamera(self, notification):
         # pjsip has actually rebuilt the local camera. Re-bind the
-        # preferences-panel preview to it so the picture comes back.
+        # preferences-panel preview to it so the picture comes back, but
+        # only while it is on screen: opening the Video section binds it.
         preview = getattr(self, '_video_preview_widget', None)
-        if preview is None:
+        if preview is None or not self._video_preview_visible():
             return
         try:
             new_producer = getattr(notification.data, 'new_camera', None) or \

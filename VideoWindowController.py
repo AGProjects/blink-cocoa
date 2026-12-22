@@ -472,21 +472,23 @@ class VideoWidget(NSView):
     
     @objc.python_method
     def setProducer(self, producer):
-        # Camera lifecycle trace. Logged at DEBUG level so it
-        # doesn't clutter the normal log but is available when
-        # tracking down "camera LED still on" reports by enabling
-        # debug logging. Each acquire/release tells you exactly
+        # Camera lifecycle trace, for "camera LED still on" reports.
+        # Only the local camera is logged, and only when this widget
+        # really takes or lets go of it. Each acquire/release tells you
         # which widget is holding the shared
         # SIPApplication.video_device producer; the LED turns off
         # once every widget has released it.
         try:
             widget_name = type(self).__name__
-            if producer is None:
-                BlinkLogger().log_debug(
-                    "[camera] release: widget=%s id=0x%x"
-                    % (widget_name, id(self)))
-            else:
-                BlinkLogger().log_debug(
+            # self.renderer is only ever attached to the local camera
+            holding = self.renderer is not None
+            if not isinstance(producer, VideoCamera):
+                if holding:
+                    BlinkLogger().log_info(
+                        "[camera] release: widget=%s id=0x%x"
+                        % (widget_name, id(self)))
+            elif not holding or self.renderer.producer is not producer:
+                BlinkLogger().log_info(
                     "[camera] acquire: widget=%s id=0x%x producer=0x%x"
                     % (widget_name, id(self), id(producer)))
         except Exception:
