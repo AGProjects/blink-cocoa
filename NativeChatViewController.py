@@ -4342,6 +4342,9 @@ class NativeChatViewController(ChatViewController):
             return
         bubble.encryption = encryption
         bubble.setNeedsDisplay_(True)
+        # the lock takes room in the header: measure again if it came or went
+        if bubble._layoutSignature() != bubble._laid_out_signature:
+            self.messageListView.setNeedsMessageLayout()
 
     @objc.python_method
     def updateMessage(self, msgid, content, is_html, expandSmileys):

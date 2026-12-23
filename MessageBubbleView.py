@@ -4119,9 +4119,17 @@ class MessageBubbleView(NSView):
         left = 0.0      # the actions are in the menu beside the bubble: nothing on the left but the sender
 
         right = 0.0
-        ticks = self._deliveryGlyphs()
-        if ticks:
-            right += width_of(ticks, glyph_font) + 4.0
+        if self.direction == 'outgoing' and self.kind != self.KIND_CALL:
+            # Room for the widest delivery mark from the start, not for the
+            # one shown now: receipts arrive after the bubble was measured,
+            # and ticks nobody reserved room for push the time and the lock
+            # out of a short bubble. Reserved, the bubble never has to move.
+            right += max(width_of(GLYPH_TICK + GLYPH_TICK, glyph_font),
+                         width_of(GLYPH_DEFERRED, glyph_font)) + 4.0
+        else:
+            ticks = self._deliveryGlyphs()
+            if ticks:
+                right += width_of(ticks, glyph_font) + 4.0
         right += width_of(self.timestamp_text, meta_font) + 4.0
         if self.lockIconPath():
             right += LOCK_SIZE + 4.0
