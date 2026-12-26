@@ -378,7 +378,57 @@ class FileTransferCache(object):
         return os.path.join(self.folder_for(meta, account, peer),
                             self._safe(display_name(meta)) or 'file')
 
+    def _other_parties(self, meta):
+        """The addresses of a transfer that are not our own accounts."""
+        from sipsimple.account import AccountManager
+        uris = []
+        for side in ('sender', 'receiver'):
+            party = meta.get(side)
+            uri = str((party.get('uri') if isinstance(party, dict) else party) or '')
+            for scheme in ('sips:', 'sip:'):
+                if uri.startswith(scheme):
+                    uri = uri[len(scheme):]
+                    break
+            if '@' in uri and uri not in uris and not AccountManager().has_account(uri):
+                uris.append(uri)
+        return uris
+
+    def _peer_folders(self, meta, peer):
+        """The peers a transfer can be filed under, the conversation's first.
+
+        A conversation with a contact that has several addresses moves between
+        them, and its files stay where they were filed. Only the addresses the
+        transfer itself names are added.
+        """
+        peers = [peer]
+        try:
+            peers += [uri for uri in self._other_parties(meta) if self._safe(uri) != self._safe(peer)]
+        except Exception as e:
+            BlinkLogger().log_debug('Cannot tell the parties of %s: %s' % (display_name(meta), e))
+        return peers
+
+    def _filing_peer(self, meta, peer):
+        """The peer a download is filed under: the address it was exchanged
+        with, as its history row, not the one the conversation is on now."""
+        from SMSViewController import same_address
+        try:
+            parties = self._other_parties(meta)
+            if len(parties) == 1 and '@' in str(peer) and not same_address(parties[0], str(peer)):
+                return parties[0]
+        except Exception as e:
+            BlinkLogger().log_debug('Cannot tell the parties of %s: %s' % (display_name(meta), e))
+        return peer
+
     def local_file(self, meta, account, peer):
+        """The downloaded file's path, or None if it is not here yet, under any
+        address it can be filed under (see _peer_folders)."""
+        for candidate in self._peer_folders(meta, peer):
+            found = self._local_file_of(meta, account, candidate)
+            if found is not None:
+                return found
+        return None
+
+    def _local_file_of(self, meta, account, peer):
         """The downloaded file's path, or None if it is not here yet.
 
         The account folder is where the file WOULD be filed now, and that is
@@ -395,7 +445,9 @@ class FileTransferCache(object):
         collide.
         """
         try:
-            path = self.path_for(meta, account, peer)
+            # create=False: this only looks, and it looks in several places
+            path = os.path.join(self.folder_for(meta, account, peer, create=False),
+                                self._safe(display_name(meta)) or 'file')
         except Exception:
             return None
         found = self._readable(path)
@@ -481,6 +533,12 @@ class FileTransferCache(object):
         return removed
 
     def purge_transfer(self, meta, account, peer):
+        """Delete the file behind one message under every address it can be
+        filed under. Returns how many files went."""
+        return sum(self._purge_transfer_of(meta, account, candidate)
+                   for candidate in self._peer_folders(meta, peer))
+
+    def _purge_transfer_of(self, meta, account, peer):
         """Delete the file behind ONE message, and forget everything held
         about it.
 
@@ -993,7 +1051,7 @@ class FileTransferCache(object):
                     kind = FAILURE_PERMANENT
                     raise ValueError('could not be decrypted')
                 payload = plaintext
-            target = self.path_for(meta, account, peer)
+            target = self.path_for(meta, account, self._filing_peer(meta, peer))
             # Written aside and moved into place. An NSImage made from a
             # path keeps the file mapped and decodes it lazily, at draw
             # time, so truncating that path in place -- which is what
