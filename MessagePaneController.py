@@ -506,7 +506,8 @@ class MessagePaneController(NSObject):
                              'OTREncryptionDidStop',
                              'PGPEncryptionStateChanged',
                              'PGPPublicKeyReceived',
-                             'BlinkConversationAccountChanged'):
+                             'BlinkConversationAccountChanged',
+                             'BlinkConversationTargetChanged'):
                     NotificationCenter().add_observer(self, name=name)
                 # The stop button belongs to the pane rather than to the
                 # conversation that started the clip, so it has to hear
@@ -591,6 +592,16 @@ class MessagePaneController(NSObject):
         account moves the conversation onto it, and the pill has to say
         so without anybody clicking anything.
         """
+        if sender is not self._selected:
+            return
+        self._setInfoLine(sender)
+        self.updateEncryptionWidgets(sender)
+        self.updateLocationButton(sender)
+
+    @objc.python_method
+    def _NH_BlinkConversationTargetChanged(self, sender, data):
+        """A conversation moved to another address of the same contact: picked
+        in the header, or the contact wrote from it."""
         if sender is not self._selected:
             return
         self._setInfoLine(sender)
@@ -1375,9 +1386,9 @@ class MessagePaneController(NSObject):
         """Continue the conversation on another address of the same contact.
 
         A conversation is keyed by address, so this is a switch to the
-        conversation with that address -- the open one if there is one --
-        not a rewrite of the one on screen. The transcript is the contact's
-        either way. The account is the one that address was last messaged
+        conversation with that address: an open one if there is one, else the
+        one on screen is moved to it (SMSViewController.setTarget). The
+        transcript is the contact's either way. The account is the one that address was last messaged
         from, else the one in use here.
         """
         viewer = self._selected
@@ -1412,6 +1423,7 @@ class MessagePaneController(NSObject):
             # contact is talked to over -- the row being clicked again, a
             # restart of the pane -- already agrees with the header.
             manager.pickMessageURIForContact(contact, uri)
+            previous = getattr(viewer, 'remote_uri', '?')
 
             new = manager.openViewerForURI(str(target))
             if new is None:
@@ -1424,7 +1436,7 @@ class MessagePaneController(NSObject):
             BlinkLogger().log_info('Messages to %s are now sent to %s (was %s)'
                                    % (getattr(contact, 'name', '?'),
                                       getattr(new, 'remote_uri', uri),
-                                      getattr(viewer, 'remote_uri', '?')))
+                                      previous))
         except Exception as e:
             BlinkLogger().log_error('Cannot switch the conversation to %s: %s' % (uri, e))
 
@@ -2791,6 +2803,15 @@ class MessagePaneController(NSObject):
         try:
             from SMSWindowManager import SMSWindowManager
             manager = SMSWindowManager()
+            # The transcript shows what every address of the contact sent, so
+            # looking at it reads them all, not only the one it is sent to now.
+            current = manager._canonical_uri(manager.conversationKeyFor(viewer))
+            others = []
+            if viewer.instance_id is None:
+                others = [key for key, count in list(manager.unread_counts.items())
+                          if count > 0 and key != current and manager.isAddressOfViewersContact(viewer, key)]
+            if others:
+                manager.markConversationsRead(others)
             # The key the badge and the rows are filed under, which for a
             # Bonjour neighbour is their instance id rather than the
             # link-local address the viewer holds. Clearing by the address

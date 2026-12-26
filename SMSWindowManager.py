@@ -86,7 +86,7 @@ from KeyEscrow import (escrow_is_missing, install_keypair, read_escrow, restore_
                        foreign_escrow, key_fingerprint, record_key_provenance, reconcile_decision)
 from HistoryManager import ChatHistory, MESSAGES_BULK_DELETE_CONTENT_TYPE, bulk_delete_criteria, bulk_delete_label
 import HistoryManager as _history_module
-from SMSViewController import SMSViewController, is_file_transfer_notice, is_otr_wire_text, is_placeholder_uri
+from SMSViewController import SMSViewController, is_file_transfer_notice, is_otr_wire_text, is_placeholder_uri, same_address
 
 
 def bare_instance_id(value):
@@ -7119,6 +7119,35 @@ class SMSWindowManagerClass(NSObject):
                                     % (getattr(viewer, 'remote_uri', viewer), account.id, e))
 
     @objc.python_method
+    def isAddressOfViewersContact(self, viewer, remote_uri):
+        """Whether remote_uri is listed in the contact of this conversation.
+
+        A viewer can also be matched to a sender by looser rules (the end of a
+        phone number, a mention in the notes); those do not count here.
+        """
+        try:
+            contact = viewer.matchingContact()
+            return contact is not None and any(same_address(uri, remote_uri) for uri in self.contactMessageURIs(contact))
+        except Exception as e:
+            BlinkLogger().log_error('Cannot tell whether %s is an address of the contact: %s' % (remote_uri, e))
+            return False
+
+    @objc.python_method
+    def adoptTarget(self, viewer, remote_uri):
+        """Move an open conversation onto the contact's address that wrote.
+
+        A reply goes to the address that wrote last, encrypted with its key,
+        as on Sylk Mobile. The caller has checked isAddressOfViewersContact.
+        """
+        if viewer is None or not remote_uri:
+            return
+        try:
+            viewer.setTarget(remote_uri)
+        except Exception as e:
+            BlinkLogger().log_error('Cannot move the conversation with %s to %s: %s'
+                                    % (getattr(viewer, 'remote_uri', viewer), remote_uri, e))
+
+    @objc.python_method
     def noteComposing(self, remote_uri, flag):
         """Record that the remote party of a conversation is (not) typing.
 
@@ -8570,11 +8599,16 @@ class SMSWindowManagerClass(NSObject):
         # target does not change while we look, and resolving it means walking
         # every contact in every group.
         target_contact = NSApp.delegate().contactsWindowController.getFirstContactMatchingURI(target)
+        # A viewer on this very address wins over one of the same contact that
+        # is on another of their addresses.
+        same_contact = None
         for window in self.windows:
             for viewer in window.viewers:
                 if viewer.matchesTargetOrInstanceAndAccount(target, instance_id, account,
                                                             target_contact):
-                    return viewer
+                    if instance_id is not None or same_address(viewer.target_uri, target):
+                        return viewer
+                    same_contact = same_contact or viewer
         for viewer, host in list(self.viewer_hosts.items()):
             if host is None or host in self.windows:
                 continue
@@ -8583,8 +8617,10 @@ class SMSWindowManagerClass(NSObject):
                 continue
             if viewer.matchesTargetOrInstanceAndAccount(target, instance_id, account,
                                                         target_contact):
-                return viewer
-        return None
+                if instance_id is not None or same_address(viewer.target_uri, target):
+                    return viewer
+                same_contact = same_contact or viewer
+        return same_contact
 
     @objc.python_method
     def viewerForTarget(self, target, display_name, account, create_if_needed=True, instance_id=None, selected_contact=None, is_replication_message=False, defer_contact=False):
@@ -8592,6 +8628,10 @@ class SMSWindowManagerClass(NSObject):
 
         Pure model work: never creates, raises or touches a window. Call
         presentViewer() to put the result on screen.
+
+        selected_contact is given by whoever opens a conversation on purpose,
+        with the address to use: a viewer of that contact found on another
+        address is moved to it. Without it the viewer is returned as it is.
         """
         instance_id = bare_instance_id(instance_id) or None
 
@@ -8612,6 +8652,8 @@ class SMSWindowManagerClass(NSObject):
         _t = load_trace_tick()
         viewer = self._findViewer(target, instance_id, account)
         load_trace_bucket('-- find viewer', _t)
+        if viewer is not None and selected_contact is not None:
+            viewer.setTarget(target)
         if viewer is None and create_if_needed:
             viewer = SMSViewController.alloc().initWithAccount_target_name_instance_(account, target, display_name, instance_id, selected_contact, is_replication_message=is_replication_message, defer_contact=defer_contact)
         return viewer
@@ -9615,15 +9657,22 @@ class SMSWindowManagerClass(NSObject):
         # them are actually using. Done before the message is handed over
         # so the transcript's note about the move sits above it rather
         # than under the message that caused it.
-        self.noteMessageAccount(account, viewer.remote_uri)
+        peer_uri = (None if account is BonjourAccount()
+                    else format_identity_to_string(window_tab_identity, format='aor'))
+        if peer_uri is not None and not self.isAddressOfViewersContact(viewer, peer_uri):
+            peer_uri = None             # filed with the conversation it was matched to
+        self.noteMessageAccount(account, peer_uri or viewer.remote_uri)
         self.adoptAccount(viewer, account)
+        # note_new_message: a real incoming message, not a silent update
+        if note_new_message:
+            self.adoptTarget(viewer, peer_uri)
 
         if note_new_message:
             self.windowForViewer(viewer).noteNewMessageForSession_(viewer)
         status = MSG_STATE_DELIVERED if direction == 'incoming' else MSG_STATE_SENT
 
         window = self.windowForViewer(viewer).window()
-        viewer.gotMessage(sender_identity, imdn_id, call_id, direction, content, content_type, is_replication_message=is_replication_message, window=window, cpim_imdn_events=cpim_imdn_events, imdn_timestamp=imdn_timestamp, account=account, status=status, metadata=metadata, counts_as_unread=note_new_message)
+        viewer.gotMessage(sender_identity, imdn_id, call_id, direction, content, content_type, is_replication_message=is_replication_message, window=window, cpim_imdn_events=cpim_imdn_events, imdn_timestamp=imdn_timestamp, account=account, status=status, metadata=metadata, counts_as_unread=note_new_message, peer_uri=peer_uri)
         
         self.noteViewer_isComposing_(viewer, False)
 

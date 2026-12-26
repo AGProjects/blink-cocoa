@@ -301,6 +301,33 @@ class MessageInfo(object):
         return time.time() >= (self.next_attempt or 0.0)
 
 
+def address_of(uri):
+    """user@host of a SIPURI or of an address in text form, as strings."""
+    if isinstance(uri, str):
+        text = uri.strip()
+        for scheme in ('sips:', 'sip:'):
+            if text.lower().startswith(scheme):
+                text = text[len(scheme):]
+                break
+        return text.split(';', 1)[0].split('?', 1)[0]
+    user = uri.user.decode() if isinstance(uri.user, bytes) else uri.user
+    host = uri.host.decode() if isinstance(uri.host, bytes) else uri.host
+    return '%s@%s' % (user, host)
+
+
+def same_address(one, other):
+    """Whether two addresses are the same one to send to.
+
+    Case does not count, and neither does the domain of a phone number: that
+    is the provider the number was dialled through, not another address.
+    """
+    one, other = address_of(one).lower(), address_of(other).lower()
+    if one == other:
+        return True
+    number, other_number = (text.partition('@')[0].lstrip('+') for text in (one, other))
+    return number == other_number and number.isdigit()
+
+
 class OTRInternalMessage(MessageInfo):
     def __init__(self, content):
         super(OTRInternalMessage, self).__init__('OTR', content=content, content_type='text/plain')
@@ -525,6 +552,10 @@ class SMSViewController(NSObject):
     
     private_key = None
     public_key = None
+    # (address, its public key), replaced as one: messages are encrypted in the
+    # sending queue's thread, which must never pair an address with the key of
+    # another one while the conversation is being moved.
+    peer_key = (None, None)
     my_public_key = None
     # The conversation load trace this viewer reports its phases under, set
     # while the viewer is built. None whenever nothing is being timed.
@@ -610,6 +641,15 @@ class SMSViewController(NSObject):
             self.target_uri = target
 
             self.encryption = OTREncryption(self)
+
+            # {message id: SIPURI of the other party}, for the messages of a
+            # contact with several addresses: what is sent about a message (a
+            # receipt, a removal) goes to the address it was exchanged with.
+            self.message_peers = {}
+            # addresses our public key was sent to
+            self.public_key_sent_to = set()
+            # {DNSLookup: route cache key it is resolving}
+            self.route_lookups = {}
 
             self.outgoing_queue = EventQueue(self._send_message)   # outgoing messages
             self.incoming_queue = EventQueue(self._receive_message) # displayed messages
@@ -821,9 +861,31 @@ class SMSViewController(NSObject):
                            'messages to %s will not be encrypted'
                            % (self.remote_uri, public_key_path, problem, self.remote_uri))
             self.public_key = None
+            self.peer_key = (self.remote_uri, None)
             return
         self.public_key = key
+        self.peer_key = (self.remote_uri, key)
         self.log_info('PGP public key of %s imported from %s' % (self.remote_uri, public_key_path))
+
+    @objc.python_method
+    def public_key_for(self, uri):
+        """The key to encrypt to this address with, or None. Never the key of
+        another address of the contact."""
+        address, key = self.peer_key
+        if address is not None and same_address(uri, address):
+            return key
+        path = "%s/%s.pubkey" % (self.keys_path, address_of(uri))
+        if not os.path.exists(path):
+            return None
+        try:
+            key, _ = pgpy.PGPKey.from_file(path)
+            problem = pgp_key_problem(key)
+        except Exception as e:
+            problem = str(e)
+        if problem:
+            self.log_error('PGP public key in %s cannot be encrypted to: %s' % (path, problem))
+            return None
+        return key
 
     @objc.python_method
     def load_private_key(self):
@@ -1178,9 +1240,9 @@ class SMSViewController(NSObject):
             # and goes out when they come back, which is right: a removal
             # that arrives late still removes.
             self.sendMessage(json.dumps({'contact': self.local_uri, 'message_id': id}),
-                             'application/sylk-message-remove')
+                             'application/sylk-message-remove', recipient_uri=self.message_peers.get(id))
         else:
-            self.sendMessage(id, 'application/sylk-api-message-remove')
+            self.sendMessage(id, 'application/sylk-api-message-remove', recipient_uri=self.message_peers.get(id))
 
     @objc.python_method
     def messages_read(self):
@@ -1454,6 +1516,123 @@ class SMSViewController(NSObject):
         return True
 
     @objc.python_method
+    def setTarget(self, target):
+        """Continue on another address of the same contact from here on.
+
+        The counterpart of setAccount for the other party. The transcript is
+        the contact's and stays. Messages already queued keep the address they
+        were written to (see _destination_of).
+
+        Returns True when the conversation actually moved.
+        """
+        if target is None or self.account is BonjourAccount() or self.instance_id is not None:
+            return False
+        if isinstance(target, str):
+            try:
+                target = SIPURI.parse(str('sip:%s' % address_of(target)))
+            except Exception as e:
+                self.log_error('Cannot send messages to %s: %s' % (target, e))
+                return False
+        if not target.user or same_address(target, self.target_uri) or self.isConferenceRoom():
+            return False
+
+        previous = self.remote_uri
+        # negotiated with the previous address
+        if self.encryption.active:
+            self.log_info('Stopping OTR: the conversation with %s is moving to %s'
+                          % (previous, address_of(target)))
+            self.stopEncryption()
+
+        try:
+            old_route = self.route_cache_key(self.target_uri)
+            new_route = self.route_cache_key(target)
+        except Exception:
+            old_route, new_route = None, True
+
+        if self.public_key_sent:
+            self.public_key_sent_to.add(address_of(previous).lower())
+
+        # The key goes first and is dropped, not just reloaded: with no key on
+        # file for the new address the old one would stay in use.
+        self.peer_key = (None, None)
+        self.public_key = None
+        self.target_uri = target
+        self.remote_uri = address_of(target)
+        self.__dict__.pop('_matching_contact', None)
+        self.public_key_sent = self.remote_uri.lower() in self.public_key_sent_to
+        self.public_key_requested = False
+        self.load_remote_public_keys()
+
+        if old_route != new_route:
+            self.routes = None
+            self.last_route = None
+            self.last_route_failure_reason = None
+            self.dns_lookup_in_progress = False
+
+        self.log_info('Messages for %s are now sent to %s' % (previous, self.remote_uri))
+        self.updatePGPEncryptionState()
+        self.notification_center.post_notification(
+            'BlinkConversationTargetChanged', sender=self,
+            data=NotificationData(uri=self.remote_uri, previous_uri=previous))
+        self.requestPublicKeyIfMissing()
+        return True
+
+    @objc.python_method
+    def _peer_uri(self, address):
+        """The SIPURI to send to for the address a message was exchanged with;
+        the conversation's own when it is the same one or cannot be used."""
+        if not address or self.account is BonjourAccount() or self.instance_id is not None:
+            return self.target_uri
+        try:
+            if same_address(address, self.target_uri):
+                return self.target_uri
+            uri = SIPURI.parse(str('sip:%s' % address_of(address)))
+            return uri if uri.user else self.target_uri
+        except Exception:
+            return self.target_uri
+
+    @objc.python_method
+    def _destination_of(self, message):
+        """Where a queued message goes: the address it was written to, which
+        is not always the one the conversation has moved to since."""
+        if self.account is BonjourAccount() or message.recipient is None:
+            return self.target_uri          # a neighbour's address changes, the neighbour does not
+        return message.recipient.uri
+
+    @objc.python_method
+    def _route_to(self, destination):
+        """The route for an address, or None when it is not resolved yet."""
+        key = self.route_cache_key(destination)
+        if key == self.route_cache_key(self.target_uri):
+            return self.last_route
+        routes = SMSWindowManager.SMSWindowManager().cachedRoutes(key)
+        return routes[0] if routes else None
+
+    @objc.python_method
+    @run_in_green_thread
+    def _resolve_and_requeue(self, message, destination):
+        """Find the route of a message for an address the conversation has left,
+        then put the message back on the queue."""
+        try:
+            key = self.route_cache_key(destination)
+            uri, tls_name = self.lookup_inputs(destination)
+            routes = DNSLookup().lookup_sip_proxy(uri, SIPSimpleSettings().sip.transport_list, tls_name=tls_name).wait()
+            if not routes:
+                raise DNSLookupError('no routes found')
+        except Exception as e:
+            self.log_info('No route to %s for message %s: %s' % (address_of(destination), message.id, e))
+            message.queued = False
+            if self.is_renderable(message):
+                message.status = MSG_STATE_FAILED_LOCAL
+                message.pjsip_id = None
+                self.messages[message.id] = message         # the heartbeat tries again
+                self.update_message_status(message.id, MSG_STATE_FAILED_LOCAL)
+            return
+        SMSWindowManager.SMSWindowManager().storeRoutes(key, routes)
+        message.queued = True
+        self.outgoing_queue.put(message)
+
+    @objc.python_method
     def matchesTargetOrInstanceAndAccount(self, target, instance_id, account,
                                           target_contact=_UNRESOLVED):
         """Is this the conversation for `target` on `account`?
@@ -1505,8 +1684,10 @@ class SMSViewController(NSObject):
         return contact
 
     @objc.python_method
-    def gotMessage(self, sender_identity, id, call_id, direction, content, content_type, is_replication_message=False, window=None,  cpim_imdn_events=None, imdn_timestamp=None, account=None, imdn_message_id=None, from_journal=False, status=None, metadata=None, counts_as_unread=False):
-    
+    def gotMessage(self, sender_identity, id, call_id, direction, content, content_type, is_replication_message=False, window=None,  cpim_imdn_events=None, imdn_timestamp=None, account=None, imdn_message_id=None, from_journal=False, status=None, metadata=None, counts_as_unread=False, peer_uri=None):
+        # peer_uri: the other party's address this message was exchanged with,
+        # when the contact has several and it may not be the conversation's.
+
         self.is_replication_message = is_replication_message
 
         if id in self.msg_id_list:
@@ -1517,13 +1698,13 @@ class SMSViewController(NSObject):
             self.log_info('Discard message %s that looped back to myself' % id)
             return
 
-        message_tuple = (sender_identity, id, call_id, direction, content, content_type, is_replication_message, window, cpim_imdn_events, imdn_timestamp, account, imdn_message_id, status, metadata, counts_as_unread)
+        message_tuple = (sender_identity, id, call_id, direction, content, content_type, is_replication_message, window, cpim_imdn_events, imdn_timestamp, account, imdn_message_id, status, metadata, counts_as_unread, peer_uri)
 
         self.incoming_queue.put(message_tuple)
 
     @objc.python_method
     def _storeCompanionRow(self, sender_identity, msgid, call_id, direction, content,
-                           content_type, imdn_timestamp, status):
+                           content_type, imdn_timestamp, status, peer_uri=None):
         """Write a sylk-message-metadata row (reply link, waveform, caption)."""
         try:
             try:
@@ -1541,7 +1722,7 @@ class SMSViewController(NSObject):
                                status=status or ('delivered' if direction == 'incoming' else 'sent'),
                                encryption='')
             # Not a message: it must not move the conversation up the list.
-            self.add_to_history(info, stamps_conversation_time=False)
+            self.add_to_history(info, stamps_conversation_time=False, peer_uri=peer_uri)
         except Exception as e:
             self.log_error('Cannot store %s %s: %s' % (content_type, msgid, e))
 
@@ -1552,17 +1733,17 @@ class SMSViewController(NSObject):
         Unread on the same terms as the row stored once it is decrypted, so a
         message that never opens still shows in the badge after a restart.
         """
-        (sender_identity, id, call_id, direction, content, content_type, is_replication_message, window, cpim_imdn_events, imdn_timestamp, account, imdn_message_id, status, metadata, counts_as_unread) = message_tuple
+        (sender_identity, id, call_id, direction, content, content_type, is_replication_message, window, cpim_imdn_events, imdn_timestamp, account, imdn_message_id, status, metadata, counts_as_unread, peer_uri) = message_tuple
         msg_id = imdn_message_id if imdn_message_id and is_replication_message else id
         try:
             from SMSWindowManager import SMSWindowManager
             on_screen = SMSWindowManager()._conversationIsOnScreen(self.account, self.remote_uri)
             unread = (counts_as_unread and direction == 'incoming' and not is_replication_message
                       and not on_screen and (status or MSG_STATE_DELIVERED) != 'displayed')
-            recipient = ChatIdentity(self.target_uri, self.display_name) if direction == 'outgoing' else ChatIdentity(self.account.uri, self.account.display_name)
+            recipient = ChatIdentity(self._peer_uri(peer_uri), self.display_name) if direction == 'outgoing' else ChatIdentity(self.account.uri, self.account.display_name)
             cpim_to = format_identity_to_string(recipient, format='full')
             cpim_from = format_identity_to_string(sender_identity, format='full') if sender_identity else ''
-            self.history.add_message(msg_id, 'sms', self.local_uri, self.conversation_peer_uri(), direction, cpim_from, cpim_to,
+            self.history.add_message(msg_id, 'sms', self.local_uri, self.filed_under(peer_uri), direction, cpim_from, cpim_to,
                                      str(timestamp), ciphertext, str(content_type), "0", status or MSG_STATE_DELIVERED,
                                      call_id=call_id, encryption='', read=0 if unread else 1)
         except Exception as e:
@@ -1572,10 +1753,13 @@ class SMSViewController(NSObject):
 
     @objc.python_method
     def _receive_message(self, message_tuple):
-        (sender_identity, id, call_id, direction, content, content_type, is_replication_message, window, cpim_imdn_events, imdn_timestamp, account, imdn_message_id, status, metadata, counts_as_unread) = message_tuple
+        (sender_identity, id, call_id, direction, content, content_type, is_replication_message, window, cpim_imdn_events, imdn_timestamp, account, imdn_message_id, status, metadata, counts_as_unread, peer_uri) = message_tuple
 
         if content_type in ('text/pgp-public-key', 'text/pgp-private-key'):
             return
+
+        if peer_uri:
+            self.message_peers[imdn_message_id if imdn_message_id and is_replication_message else id] = self._peer_uri(peer_uri)
 
         # Two content types that never take the text path, for opposite
         # reasons: application/sylk-location-sharing carries coordinate
@@ -1602,7 +1786,7 @@ class SMSViewController(NSObject):
             # unrelated remark. A journal entry the manager already stored
             # lands on the duplicate path of add_message and is left as is.
             self._storeCompanionRow(sender_identity, id, call_id, direction, content,
-                                    content_type, imdn_timestamp, status)
+                                    content_type, imdn_timestamp, status, peer_uri=peer_uri)
             link = reply_metadata(content)
             if link is not None:
                 self.note_reply_link(link, timestamp=imdn_timestamp)
@@ -1860,7 +2044,7 @@ class SMSViewController(NSObject):
             self.notification_center.post_notification('ChatViewControllerDidDisplayMessage', sender=self, data=NotificationData(id=msg_id, direction=direction, history_entry=False, status=status, is_replication_message=is_replication_message, remote_party=format_identity_to_string(sender_identity), local_party=format_identity_to_string(self.account) if self.account is not BonjourAccount() else 'bonjour@local', check_contact=True))
 
             # save to history
-            recipient = ChatIdentity(self.target_uri, self.display_name) if direction == 'outgoing' else ChatIdentity(self.account.uri, self.account.display_name)
+            recipient = ChatIdentity(self._peer_uri(peer_uri), self.display_name) if direction == 'outgoing' else ChatIdentity(self.account.uri, self.account.display_name)
             
             if direction == 'outgoing' and not sender_identity.display_name:
                 try:
@@ -1886,7 +2070,7 @@ class SMSViewController(NSObject):
                       and not is_replication_message and not on_screen
                       and status != 'displayed')
             self.add_to_history(mInfo, stamps_conversation_time=not timestamp_is_fabricated,
-                                unread=unread)
+                                unread=unread, peer_uri=peer_uri)
 
             if require_displayed_notification:
                 self.not_read_queue.put(msg_id)
@@ -2036,7 +2220,7 @@ class SMSViewController(NSObject):
         """
         (sender_identity, id, call_id, direction, content, content_type,
          is_replication_message, window, cpim_imdn_events, imdn_timestamp,
-         account, imdn_message_id, status, metadata, counts_as_unread) = message_tuple
+         account, imdn_message_id, status, metadata, counts_as_unread, peer_uri) = message_tuple
 
         payload = self._location_payload(content, metadata, content_type)
         if payload is None:
@@ -2067,7 +2251,8 @@ class SMSViewController(NSObject):
         if payload['is_signal']:
             self._stamp_location_ended(payload, id)
             self._persist_location_message(id, call_id, direction, sender_identity,
-                                           timestamp, payload, content_type, status_label)
+                                           timestamp, payload, content_type, status_label,
+                                           peer_uri=peer_uri)
             return
 
         bubble_id = location_bubble_id(payload, id)
@@ -2438,7 +2623,7 @@ class SMSViewController(NSObject):
     @objc.python_method
     def _persist_location_message(self, msgid, call_id, direction, sender_identity,
                                   timestamp, payload, content_type, status_label,
-                                  track=None):
+                                  track=None, peer_uri=None):
         """Insert a chat_messages row for a location message.
 
         ``msgid`` is the row's primary key — for a coordinate tick that
@@ -2451,7 +2636,7 @@ class SMSViewController(NSObject):
         decrypted in place, which is what the replay path expects (see
         storable_envelope).
         """
-        recipient = ChatIdentity(self.target_uri, self.display_name) if direction == 'outgoing' else ChatIdentity(self.account.uri, self.account.display_name)
+        recipient = ChatIdentity(self._peer_uri(peer_uri), self.display_name) if direction == 'outgoing' else ChatIdentity(self.account.uri, self.account.display_name)
         if direction == 'outgoing' and not sender_identity.display_name:
             try:
                 sender_identity.display_name = self.account.display_name
@@ -2463,7 +2648,7 @@ class SMSViewController(NSObject):
             content=storable_envelope(payload, track),
             content_type=content_type, status=status_label, encryption='',
         )
-        self.add_to_history(mInfo)
+        self.add_to_history(mInfo, peer_uri=peer_uri)
 
     @objc.python_method
     def _send_read_notification(self, id):
@@ -2551,7 +2736,7 @@ class SMSViewController(NSObject):
 
     @objc.python_method
     def _NH_PGPPublicKeyReceived(self, stream, data):
-        if data.uri != self.remote_uri:
+        if address_of(data.uri).lower() != self.remote_uri.lower():
             return
 
         self.log_info("Public PGP key for %s was updated" % self.remote_uri)
@@ -3570,6 +3755,23 @@ class SMSViewController(NSObject):
             return False
 
     @objc.python_method
+    def _receiver_uri(self, meta):
+        """The address a transfer goes to, the conversation's own when it
+        does not say or is addressed to us."""
+        if self._isSelfTransfer(meta):
+            return self.target_uri
+        try:
+            return self._peer_uri(str(meta.get('receiver', {}).get('uri') or ''))
+        except AttributeError:
+            return self.target_uri
+
+    @objc.python_method
+    def _receiver_key(self, meta):
+        """The key of the address the file goes to, which the conversation may
+        have left while the file was being prepared."""
+        return self.public_key_for(self._receiver_uri(meta))
+
+    @objc.python_method
     def _canEncryptFile(self, meta):
         from FileTransferCache import MAX_ENCRYPT_BYTES
         try:
@@ -3582,7 +3784,7 @@ class SMSViewController(NSObject):
             # business on a file they are not being sent.
             if self.my_public_key is None:
                 return False
-        elif self.public_key is None:
+        elif self._receiver_key(meta) is None:
             return False
         try:
             return int(meta.get('filesize') or 0) <= MAX_ENCRYPT_BYTES
@@ -3602,8 +3804,9 @@ class SMSViewController(NSObject):
         # In the PGP worker when there is one: pgpy armours one bit at a time,
         # holding the GIL for seconds on a big file (PGPFiles)
         import PGPFiles
+        receiver_key = None if self._isSelfTransfer(meta) else self._receiver_key(meta)
         keys = [str(self.my_public_key)] if self._isSelfTransfer(meta) else \
-            [str(self.public_key)] + ([str(self.my_public_key)] if self.my_public_key else [])
+            [str(receiver_key)] + ([str(self.my_public_key)] if self.my_public_key else [])
         if PGPFiles.encrypt_file(path, target, keys):
             self.log_info('Encrypted %s for upload (%s bytes)'
                           % (meta['filename'], os.path.getsize(target)))
@@ -3629,7 +3832,7 @@ class SMSViewController(NSObject):
                 encrypted = self.my_public_key.encrypt(pgp_message, cipher=cipher,
                                                        sessionkey=sessionkey)
             else:
-                encrypted = self.public_key.encrypt(pgp_message, cipher=cipher,
+                encrypted = receiver_key.encrypt(pgp_message, cipher=cipher,
                                                     sessionkey=sessionkey)
                 if self.my_public_key:
                     encrypted = self.my_public_key.encrypt(encrypted, cipher=cipher,
@@ -3651,7 +3854,8 @@ class SMSViewController(NSObject):
         same id, so the journal folds into this row instead of drawing the
         transfer a second time.
         """
-        recipient = ChatIdentity(self.target_uri, self.display_name)
+        receiver = self._receiver_uri(meta)
+        recipient = ChatIdentity(receiver, self.display_name)
         mInfo = MessageInfo(
             meta['transfer_id'], call_id=meta['transfer_id'], direction='outgoing',
             sender=ChatIdentity(self.account.uri, self.account.display_name),
@@ -3659,7 +3863,8 @@ class SMSViewController(NSObject):
             content_type=FILE_TRANSFER_CONTENT_TYPE, status=status,
             encryption='verified' if meta.get('encrypted') else '',
         )
-        self.add_to_history(mInfo)
+        self.message_peers[mInfo.id] = receiver
+        self.add_to_history(mInfo, peer_uri=receiver)
 
     @objc.python_method
     @run_in_gui_thread
@@ -3702,14 +3907,21 @@ class SMSViewController(NSObject):
         self.chatViewController.startTransferProgressTimer()
 
     @objc.python_method
-    def add_to_history(self, message, stamps_conversation_time=True, unread=False):
+    def filed_under(self, peer_uri=None):
+        """The key a message exchanged with this address is filed under."""
+        if peer_uri is None or self._peer_uri(peer_uri) is self.target_uri:
+            return self.conversation_peer_uri()
+        return address_of(peer_uri)
+
+    @objc.python_method
+    def add_to_history(self, message, stamps_conversation_time=True, unread=False, peer_uri=None):
         #self.log_info('%s %s message %s saved with status %s' % (message.direction.title(), message.content_type, message.id, message.status))
         # writes the record to the sql database
         cpim_to = format_identity_to_string(message.recipient, format='full') if message.recipient else ''
         cpim_from = format_identity_to_string(message.sender, format='full') if message.sender else ''
         cpim_timestamp = str(message.timestamp)
         
-        remote_uri = self.conversation_peer_uri()
+        remote_uri = self.filed_under(peer_uri)
         self.msg_id_list.add(message.id)
 
         self.history.add_message(message.id, 'sms', self.local_uri, remote_uri, message.direction, cpim_from, cpim_to, cpim_timestamp, message.content.decode(), message.content_type, "0", message.status, call_id=message.call_id, encryption=message.encryption,
@@ -3750,10 +3962,14 @@ class SMSViewController(NSObject):
         if not self.account.sms.enable_imdn:
             return
 
+        # to whoever wrote it, which is not always where the conversation is now
+        recipient_uri = self.message_peers.get(message_id) or self.target_uri
+        if self.account is BonjourAccount():
+            recipient_uri = self.target_uri
         notification = DisplayNotification('displayed') if event == 'displayed' else DeliveryNotification(event)
-        content = IMDNDocument.create(message_id=message_id, datetime=ISOTimestamp.now(), recipient_uri=self.target_uri, notification=notification)
+        content = IMDNDocument.create(message_id=message_id, datetime=ISOTimestamp.now(), recipient_uri=recipient_uri, notification=notification)
         #self.log_info('Composing IMDN %s for message %s' % (event, message_id))
-        self.sendMessage(content, IMDNDocument.content_type)
+        self.sendMessage(content, IMDNDocument.content_type, recipient_uri=recipient_uri)
 
     @objc.python_method
     def sendMyPublicKey(self, force=False):
@@ -3797,12 +4013,15 @@ class SMSViewController(NSObject):
     @objc.python_method
     @run_in_gui_thread
     def sendMessage(self, content, content_type="text/plain", timestamp=None,
-                    reply_to=None):
+                    reply_to=None, recipient_uri=None):
         """Queue a message. Returns its id, or None if nothing was queued.
 
         `reply_to` is the id of the message being answered: the companion
         link goes out just before the reply, so the peer has it in hand
         when the reply arrives.
+
+        `recipient_uri` is for what is sent about a message exchanged with
+        another address of the contact; the default is the conversation's.
         """
         if self.isConferenceRoom():
             # a room is joined over MSRP, never sent SIP MESSAGEs
@@ -3824,6 +4043,7 @@ class SMSViewController(NSObject):
 
         if host.default_ip:
             if isinstance(content, OTRInternalMessage):
+                content.recipient = ChatIdentity(self.target_uri, self.display_name)
                 self.outgoing_queue.put(content)
                 return
         else:
@@ -3853,7 +4073,7 @@ class SMSViewController(NSObject):
         else:
             encryption = ''
 
-        recipient = ChatIdentity(self.target_uri, self.display_name)
+        recipient = ChatIdentity(recipient_uri or self.target_uri, self.display_name)
 
         mInfo = MessageInfo(id, sender=self.account, recipient=recipient, timestamp=timestamp, content_type=content_type, content=content, status=status, encryption=encryption)
 
@@ -3861,6 +4081,7 @@ class SMSViewController(NSObject):
             icon = NSApp.delegate().contactsWindowController.iconPathForSelf()
             self.chatViewController.showMessage('', id, 'outgoing', None, icon, content, timestamp, state=status, media_type='sms', encryption=encryption)
 
+            self.message_peers[mInfo.id] = recipient.uri
             self.add_to_history(mInfo)
             self.messages[mInfo.id] = mInfo
         
@@ -3997,20 +4218,33 @@ class SMSViewController(NSObject):
 
         uri, tls_name = self.lookup_inputs(target_uri)
         self.log_info("Starting DNS lookup for %s (tls_name=%s)" % (uri, tls_name))
+        self.route_lookups[lookup] = self.route_cache_key(target_uri)
         lookup.lookup_sip_proxy(uri, settings.sip.transport_list, tls_name=tls_name)
 
     @objc.python_method
+    def _lookup_is_stale(self, key):
+        """The conversation moved while its route was being looked up: the
+        answer is for an address or account it is no longer on."""
+        return key is not None and key != self.route_cache_key(self.target_uri)
+
+    @objc.python_method
     def _NH_DNSLookupDidFail(self, lookup, data):
-        self.dns_lookup_in_progress = False
         self.notification_center.remove_observer(self, sender=lookup)
+        if self._lookup_is_stale(self.route_lookups.pop(lookup, None)):
+            return
+        self.dns_lookup_in_progress = False
         message = "DNS lookup for %s failed" % self.target_uri.host.decode()
         self.log_info(message)
         self.setRoutesFailed(message)
 
     @objc.python_method
     def _NH_DNSLookupDidSucceed(self, lookup, data):
-        self.dns_lookup_in_progress = False
         self.notification_center.remove_observer(self, sender=lookup)
+        key = self.route_lookups.pop(lookup, None)
+        if self._lookup_is_stale(key):
+            SMSWindowManager.SMSWindowManager().storeRoutes(key, data.result)
+            return
+        self.dns_lookup_in_progress = False
         result_text = ', '.join(('%s:%s (%s)' % (result.address, result.port, result.transport.upper()) for result in data.result))
         self.log_info("DNS lookup for %s succeeded: %s" % (self.target_uri.host.decode(), result_text))
         try:
@@ -4069,11 +4303,11 @@ class SMSViewController(NSObject):
         if row is None:
             self.log_error('Cannot resend message %s: no outgoing row for it' % msgid)
             return
-        self._requeue_for_resend(msgid, row.body, row.content_type, row.time)
+        self._requeue_for_resend(msgid, row.body, row.content_type, row.time, row.remote_uri, row.encryption)
 
     @objc.python_method
     @run_in_gui_thread
-    def _requeue_for_resend(self, msgid, body, content_type, when):
+    def _requeue_for_resend(self, msgid, body, content_type, when, peer_uri=None, encryption=''):
         if content_type == FILE_TRANSFER_CONTENT_TYPE:
             self._resendTransfer(msgid, body)
             return
@@ -4087,11 +4321,12 @@ class SMSViewController(NSObject):
                 timestamp = ISOTimestamp(when)
             except Exception:
                 timestamp = ISOTimestamp.now()
-        recipient = ChatIdentity(self.target_uri, self.display_name)
+        recipient = ChatIdentity(self._peer_uri(peer_uri), self.display_name)
+        if recipient.uri is self.target_uri:
+            encryption = 'verified' if self.pgp_encrypted else ''
         info = MessageInfo(msgid, sender=self.account, recipient=recipient, timestamp=timestamp,
                            content=body or '', content_type=content_type or 'text/plain',
-                           status=MSG_STATE_FAILED_LOCAL,
-                           encryption='verified' if self.pgp_encrypted else '')
+                           status=MSG_STATE_FAILED_LOCAL, encryption=encryption or '')
         self.messages[msgid] = info
         self.log_info('Resending message %s on request' % msgid)
         self.update_message_status(msgid, 'queued')
@@ -4127,7 +4362,8 @@ class SMSViewController(NSObject):
             return
         name = display_name(meta)
         stored = (cache.local_file(meta, self.local_uri, self.remote_uri)
-                  or cache.local_file(meta, self.local_uri, self.conversation_peer_uri()))
+                  or cache.local_file(meta, self.local_uri, self.conversation_peer_uri())
+                  or cache.local_file(meta, self.local_uri, address_of(self._receiver_uri(meta))))
         if stored is None:
             self.log_error('Cannot resend %s (%s): its copy is no longer here' % (msgid, name))
             self.chatViewController.showSystemMessage(
@@ -4526,7 +4762,23 @@ class SMSViewController(NSObject):
             # queued, not lost, and the clock on the bubble already says so.
             return
 
-        if self.is_renderable(message):
+        destination = self._destination_of(message)
+        # Written to an address this conversation has moved away from since:
+        # its own route and key, and never the OTR session, which is with the
+        # current address.
+        elsewhere = destination is not self.target_uri and not same_address(destination, self.target_uri)
+        route = self.last_route
+        if elsewhere:
+            route = self._route_to(destination)
+            if route is None:
+                message.queued = True
+                self._resolve_and_requeue(message, destination)
+                return
+
+        if self.is_renderable(message) and elsewhere:
+            self.sent_readable_messages.add(message.id)
+            content = message.content
+        elif self.is_renderable(message):
             self.sent_readable_messages.add(message.id)
 
             try:
@@ -4604,20 +4856,26 @@ class SMSViewController(NSObject):
                     additional_cpim_headers = [CPIMHeader('Message-ID', ns, message.id)]
                     additional_cpim_headers.append(CPIMHeader('Disposition-Notification', ns, 'positive-delivery, display'))
 
-            if self.public_key and self.account.sms.enable_pgp and not self.encryption.active and self.is_renderable(message):
+            peer_key = self.public_key_for(destination) if self.is_renderable(message) else None
+            # written as encrypted, but nothing to encrypt it with: held below
+            key_is_gone = elsewhere and bool(message.encryption) and peer_key is None
+            if ((peer_key or key_is_gone) and (self.account.sms.enable_pgp or key_is_gone)
+                    and (elsewhere or not self.encryption.active) and self.is_renderable(message)):
                 try:
+                    if key_is_gone:
+                        raise ValueError('no public key for %s' % address_of(destination))
                     pgp_message = pgpy.PGPMessage.new(content)
                     cipher = pgpy.constants.SymmetricKeyAlgorithm.AES256
                     if self.my_public_key:
                         sessionkey = cipher.gen_key()
-                        encrypted_content = self.public_key.encrypt(pgp_message, cipher=cipher, sessionkey=sessionkey)
+                        encrypted_content = peer_key.encrypt(pgp_message, cipher=cipher, sessionkey=sessionkey)
                         encrypted_content = self.my_public_key.encrypt(encrypted_content, cipher=cipher, sessionkey=sessionkey)
                         del sessionkey
                     else:
-                        encrypted_content = self.public_key.encrypt(pgp_message, cipher=cipher)
+                        encrypted_content = peer_key.encrypt(pgp_message, cipher=cipher)
 
                     content = str(encrypted_content).encode()
-                    if not self.pgp_encrypted:
+                    if not self.pgp_encrypted and not elsewhere:
                         self.notification_center.post_notification('PGPEncryptionStateChanged', sender=self)
                         self.pgp_encrypted = True
                 except Exception as e:
@@ -4648,7 +4906,7 @@ class SMSViewController(NSObject):
                                   message.content_type,
                                   charset='utf-8',
                                   sender=ChatIdentity(self.account.uri, self.account.display_name),
-                                  recipients=[ChatIdentity(self.target_uri, None)],
+                                  recipients=[ChatIdentity(destination, None)],
                                   timestamp=message.timestamp,
                                   additional_headers=additional_cpim_headers)
 
@@ -4664,8 +4922,8 @@ class SMSViewController(NSObject):
             from_uri.parameters['instance_id'] = settings.instance_id
 
         message_request = Message(FromHeader(from_uri, self.account.display_name),
-                                  ToHeader(self.target_uri),
-                                  RouteHeader(self.last_route.uri),
+                                  ToHeader(destination),
+                                  RouteHeader(route.uri),
                                   content_type,
                                   payload,
                                   credentials=self.account.credentials,
@@ -4704,7 +4962,10 @@ class SMSViewController(NSObject):
 
                 if not self.is_renderable(message):
                     if message.content_type == 'text/pgp-public-key':
-                        self.public_key_sent = True
+                        sent_to = self._destination_of(message)
+                        self.public_key_sent_to.add(address_of(sent_to).lower())
+                        if same_address(sent_to, self.target_uri):
+                            self.public_key_sent = True
 
                     if message.content_type == IMDNDocument.content_type:
                         self.update_message_status(message.imdn_id, message.imdn_status, direction='incoming')
@@ -4786,7 +5047,7 @@ class SMSViewController(NSObject):
             if data.code >= 500 or data.code == 0 or (data.code == 408 and entity == 'local'):
                 try:
                     SMSWindowManager.SMSWindowManager().invalidateRoutes(
-                        self.route_cache_key(self.target_uri), 'send failed %s' % data.code)
+                        self.route_cache_key(self._destination_of(message) if message is not None else self.target_uri), 'send failed %s' % data.code)
                 except Exception:
                     pass
 
@@ -6010,6 +6271,9 @@ class SMSViewController(NSObject):
                     self.note_media_label(caption)
                     continue
 
+                if message.msgid not in self.message_peers:
+                    self.message_peers[message.msgid] = self._peer_uri(message.remote_uri)
+
                 if (message.direction == 'incoming' and message.status != MSG_STATE_DISPLAYED and message.media_type == ''
                         and self._receiptAllowed(message.time)):
                     self.not_read_queue.put(message.msgid)
@@ -6252,9 +6516,11 @@ class SMSViewController(NSObject):
                             and self.bonjourNeighbourIsOnline()
                             and ISOTimestamp.now() - timestamp < datetime.timedelta(days=7)):
 
-                        encryption = 'verified' if self.pgp_encrypted else ''
-
-                        recipient = ChatIdentity(self.target_uri, self.display_name)
+                        recipient = ChatIdentity(self._peer_uri(message.remote_uri), self.display_name)
+                        if recipient.uri is self.target_uri:
+                            encryption = 'verified' if self.pgp_encrypted else ''
+                        else:
+                            encryption = message.encryption or ''
                         mInfo = MessageInfo(message.msgid, sender=self.account, recipient=recipient, timestamp=timestamp, content=message.body, status=message.status, encryption=encryption)
                         
                         self.log_info('Resending message %s to %s' % (message.msgid, recipient))
