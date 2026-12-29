@@ -160,7 +160,7 @@ from HistoryViewer import HistoryViewer
 from ContactCell import ContactCell  # this is used from the UI
 from ContactListModel import presence_status_for_contact, BlinkContact, BlinkBlockedPresenceContact, BonjourBlinkContact, BlinkConferenceContact, BlinkPresenceContact, BlinkGroup, AllContactsBlinkGroupBlinkPresenceContact
 from ContactListModel import BlinkPendingWatcher, LdapSearchResultContact, HistoryBlinkContact, VoicemailBlinkContact, SearchResultContact, SystemAddressBookBlinkContact, Avatar
-from ContactListModel import DefaultUserAvatar, DefaultMultiUserAvatar, ICON_SIZE, HistoryBlinkGroup, MissedCallsBlinkGroup, IncomingCallsBlinkGroup, OutgoingCallsBlinkGroup, OnlineGroup
+from ContactListModel import DefaultUserAvatar, DefaultMultiUserAvatar, ICON_SIZE, HistoryBlinkGroup, MissedCallsBlinkGroup, IncomingCallsBlinkGroup, OutgoingCallsBlinkGroup, OnlineGroup, UnreadBlinkGroup, NO_MESSAGES
 from ContactListModel import bonjour_offline_uri
 from MediaStream import STATE_CONNECTED, STREAM_CONNECTED, STREAM_RINGING, STREAM_PROPOSING
 from EnrollmentController import EnrollmentController
@@ -507,6 +507,7 @@ class ContactWindowController(NSWindowController):
     presenceWatchersMenu = objc.IBOutlet()
     presencePopUpMenu = objc.IBOutlet()
     windowMenu = objc.IBOutlet()
+    nextUnreadMenuItem = None
     restoreContactsMenu = objc.IBOutlet()
     alwaysOnTopMenuItem = objc.IBOutlet()
     useSpeechRecognitionMenuItem = objc.IBOutlet()
@@ -698,6 +699,7 @@ class ContactWindowController(NSWindowController):
         nc.add_observer(self, name="BlinkConferenceGotUpdate")
         nc.add_observer(self, name="BlinkDidRenegotiateStreams")
         nc.add_observer(self, name="BlinkContactsHaveChanged")
+        nc.add_observer(self, name="BlinkUnreadMessageCountChanged")
         nc.add_observer(self, name="BlinkMuteChangedState")
         nc.add_observer(self, name="BlinkShouldTerminate")
         nc.add_observer(self, name="BlinkSessionChangedState")
@@ -765,6 +767,7 @@ class ContactWindowController(NSWindowController):
 
         self.contactsMenu.itemWithTag_(42).setEnabled_(True)  # Dialpad
         self.addKeyEscrowMenuItem()
+        self.addNextUnreadMenuItem()
 
         if not NSApp.delegate().answering_machine_enabled:
             # Answering machine
@@ -1045,7 +1048,7 @@ class ContactWindowController(NSWindowController):
 
         if sender is self.model:
             self.contactOutline.reloadData()
-            for group in self.model.groupsList:
+            for group in self.model.allGroupsList:
                 if group.group is not None and group.group.expanded:
                     self.contactOutline.expandItem_expandChildren_(group, False)
         else:
@@ -1087,7 +1090,9 @@ class ContactWindowController(NSWindowController):
         while item != NSNotFound:
             object = outline.itemAtRow_(item)
             if isinstance(object, BlinkContact):
-                contacts.append(object)
+                # a row of the Unread group goes once it is read: what is done
+                # with the selection is done with the contact's lasting row
+                contacts.append(self.model.listedRow(object))
             elif includeGroups and isinstance(object, BlinkGroup):
                 contacts.append(object)
             item = selection.indexGreaterThanIndex_(item)
@@ -1518,6 +1523,71 @@ class ContactWindowController(NSWindowController):
             item = self.restoreContactsMenu.insertItemWithTitle_action_keyEquivalent_atIndex_(title, "restoreContactsClicked:", "", 0)
             item.setTarget_(self)
             item.setRepresentedObject_((file, timestamp))
+
+    @objc.python_method
+    def addNextUnreadMenuItem(self):
+        """Put Next Unread Conversation after Messages in the Window menu; at
+        runtime, as addKeyEscrowMenuItem and for the same reason. Shift-Cmd-U:
+        Cmd-U is Underline."""
+        try:
+            if self.windowMenu.indexOfItemWithTarget_andAction_(self, "showNextUnreadConversation:") >= 0:
+                return
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                NSLocalizedString("Next Unread Conversation", "Menu item"), "showNextUnreadConversation:", "U")
+            item.setTarget_(self)
+            item.setEnabled_(False)     # while there is something unread (_NH_BlinkUnreadMessageCountChanged)
+            index = self.windowMenu.indexOfItemWithTarget_andAction_(None, "showSMSWindow:")
+            if index >= 0:
+                self.windowMenu.insertItem_atIndex_(item, index + 1)
+            else:
+                self.windowMenu.addItem_(item)
+            self.nextUnreadMenuItem = item
+        except Exception as e:
+            BlinkLogger().log_error('Cannot add the Next Unread Conversation menu item: %s' % e)
+
+    @objc.python_method
+    def _NH_BlinkUnreadMessageCountChanged(self, notification):
+        if self.nextUnreadMenuItem is not None:
+            self.nextUnreadMenuItem.setEnabled_(bool(getattr(notification.data, 'total', 0)))
+
+    @objc.IBAction
+    def showNextUnreadConversation_(self, sender):
+        """The conversation with the newest unread message, in the message pane;
+        another one than the selected one if there is, so doing it again goes
+        through all of them."""
+        manager = SMSWindowManager.SMSWindowManager()
+        keys = list(manager.countedUnreadCounts())
+        if not keys:
+            return
+        shown = set()
+        for contact in self.getSelectedContacts():
+            shown |= self.model.conversationKeysForRow(contact)
+        keys = [key for key in keys if key not in shown] or keys
+        key = max(keys, key=lambda key: manager.lastMessageTimeForURI(key) or NO_MESSAGES)
+        BlinkLogger().log_info('Opening the next unread conversation, with %s (%d left, this one included)' % (key, len(keys)))
+
+        if self.mainTabView.selectedTabViewItem().identifier() != "contacts":
+            self.resetWidgets()
+            self.searchContacts()
+            self.mainTabView.selectTabViewItemWithIdentifier_("contacts")
+        self.model.updateUnreadRows(add_unknown=True)
+        contact = self.model.unreadRowForKey(key)
+        if contact is None:
+            self.openMessagesForURI(key)
+            return
+        self.showWindow_(None)
+        self.window().makeKeyAndOrderFront_(None)
+        if not self.isMessagesPaneVisible():
+            # the pane opens on the selection, not on what it showed last
+            pane = self.messagePane()
+            if pane is not None:
+                pane.selectViewer(None)
+        self.contactOutline.expandItem_(self.model.unread_group)
+        row = self.contactOutline.rowForItem_(contact)
+        if row >= 0:
+            self.contactOutline.selectRowIndexes_byExtendingSelection_(NSIndexSet.indexSetWithIndex_(row), False)
+            self.contactOutline.scrollRowToVisible_(row)
+        self.showMessagesPane()
 
     @objc.python_method
     def updateWindowMenu(self):
@@ -2477,7 +2547,10 @@ class ContactWindowController(NSWindowController):
         contacts = self.getSelectedContacts()
         group = None
         if contacts:
-            group = self.contactOutline.parentForItem_(contacts[0])
+            # asked of the row itself: contacts has the lasting rows of those in Unread
+            group = self.contactOutline.parentForItem_(self.contactOutline.itemAtRow_(self.contactOutline.selectedRow()))
+            if group is not self.model.unread_group:
+                group = self.contactOutline.parentForItem_(contacts[0])
         return contacts, group
 
     @objc.python_method
@@ -2657,6 +2730,9 @@ class ContactWindowController(NSWindowController):
                 item = None
             else:
                 item = self.searchOutline.itemAtRow_(sel)
+
+        in_unread_group = any(item is row for row in self.model.unread_group.contacts)
+        item = self.model.listedRow(item)
 
         if item is None:
             for item in self.contactContextMenu.itemArray():
@@ -3258,7 +3334,7 @@ class ContactWindowController(NSWindowController):
                         mitem = self.contactContextMenu.addItemWithTitle_action_keyEquivalent_(NSLocalizedString("Add %s to", "Menu item") % item.uri, "", "")
                         self.contactContextMenu.setSubmenu_forItem_(name_submenu, mitem)
 
-            group = self.groupForContact(item)
+            group = self.model.unread_group if in_unread_group else self.groupForContact(item)
             if group is not None and getattr(group, "isDeletedGroup", None) and group.isDeletedGroup():
                 group = _DeletedGroupMenuPolicy
             # A contact in NO group is still deletable. deleteContact works on
@@ -3298,10 +3374,12 @@ class ContactWindowController(NSWindowController):
             lastItem = self.contactContextMenu.addItemWithTitle_action_keyEquivalent_(NSLocalizedString("%s Group", "Menu item") % item.name, "", "")
             lastItem.setEnabled_(False)
             self.contactContextMenu.addItem_(NSMenuItem.separatorItem())
-            if item.isMessagesGroup():
+            if item.isMessagesGroup() or isinstance(item, UnreadBlinkGroup):
                 lastItem = self.contactContextMenu.addItemWithTitle_action_keyEquivalent_(NSLocalizedString("Mark All as Read", "Menu item"), "markMessagesGroupRead:", "")
                 lastItem.setEnabled_(item.hasUnreadContacts())
                 lastItem.setRepresentedObject_(item)
+                if isinstance(item, UnreadBlinkGroup):
+                    return      # not the user's to rename, delete or move
                 self.contactContextMenu.addItem_(NSMenuItem.separatorItem())
 
             # adding a contact is the Contacts button's (Add Contact... / Add Group...), not a group's
@@ -6713,7 +6791,7 @@ class ContactWindowController(NSWindowController):
     def showPresenceInfo_(self, sender):
         if sender.tag() == 50:  # main menu selected
             row = self.contactOutline.selectedRow()
-            selected = self.contactOutline.itemAtRow_(row) if row >= 0 else None
+            selected = self.model.listedRow(self.contactOutline.itemAtRow_(row)) if row >= 0 else None
             if selected is not None:
                 has_presence_info = isinstance(selected, BlinkPresenceContact) and selected.pidfs_map
                 if has_presence_info:
@@ -6882,9 +6960,11 @@ class ContactWindowController(NSWindowController):
     def contactSelectionChanged_(self, notification):
         self.updateStartSessionButtons()
         # Extending the selection with shift is picking contacts to act on
-        # together, not opening a conversation: the pane stays where it is.
-        if len(self.getSelectedContacts()) <= 1:
+        # together, not opening a conversation: the pane stays where it is. It
+        # does too while the selection follows a contact out of the Unread group.
+        if not self.model.updating_unread_rows and len(self.getSelectedContacts()) <= 1:
             self.switchMessagePaneToSelectedContact()
+        self.model.scheduleUnreadUpdate()       # a read conversation left leaves the Unread group
         readonly = any((getattr(c, "editable", None) is False) for c in self.getSelectedContacts(True))
 
         self.contactsMenu.itemWithTag_(31).setEnabled_(not readonly and len(self.getSelectedContacts(includeGroups=False)) > 0)
@@ -7683,8 +7763,9 @@ class ContactWindowController(NSWindowController):
                 # promoted to the top of the list.
                 self.model.moveBonjourGroupFirst()
                 self.contactOutline.reloadData()
-                self.contactOutline.selectRowIndexes_byExtendingSelection_(NSIndexSet.indexSetWithIndex_(0), False)
-                self.contactOutline.scrollRowToVisible_(0)
+                row = max(self.contactOutline.rowForItem_(self.model.bonjour_group), 0)     # under the Unread group
+                self.contactOutline.selectRowIndexes_byExtendingSelection_(NSIndexSet.indexSetWithIndex_(row), False)
+                self.contactOutline.scrollRowToVisible_(row)
             else:
                 # Leaving the Bonjour account demotes the Bonjour group to the
                 # end of the list, it is not restored to its former position.
@@ -8474,8 +8555,9 @@ class ContactWindowController(NSWindowController):
             has_presence_info = False
             if selected:
                 if isinstance(selected, BlinkContact):
-                    selected_contact = selected
                     selected_group = self.contactOutline.parentForItem_(selected)
+                    selected = self.model.listedRow(selected)
+                    selected_contact = selected
                     has_presence_info = isinstance(selected, BlinkPresenceContact) and selected.pidfs_map
                 elif isinstance(selected, BlinkGroup):
                     selected_contact = None
@@ -8498,7 +8580,7 @@ class ContactWindowController(NSWindowController):
             item = self.contactsMenu.itemWithTag_(33)  # Add Group
             item.setEnabled_(True)
             item = self.contactsMenu.itemWithTag_(34)  # Edit Group
-            item.setEnabled_(selected_group)
+            item.setEnabled_(selected_group and selected_group is not self.model.unread_group)
             item.setRepresentedObject_(selected_group)
             item = self.contactsMenu.itemWithTag_(35)  # Delete Group
             item.setEnabled_(selected_group and selected_group.deletable)
@@ -9860,6 +9942,8 @@ class ContactWindowController(NSWindowController):
             # full reloadData when only one group/contact changed).
             (sender,) = tuple(senders)
             self.refreshContactsList(sender)
+
+        self.model.scheduleUnreadUpdate()       # contacts came, went or changed groups
 
         # BlinkLogger().log_info('startup: searchContacts enter')
         self.searchContacts()

@@ -20,6 +20,7 @@ __all__ = ['BlinkContact',
            'OutgoingCallsBlinkGroup',
            'IncomingCallsBlinkGroup',
            'AddressBookBlinkGroup',
+           'UnreadBlinkGroup',
            'Avatar',
            'DefaultUserAvatar',
            'DefaultMultiUserAvatar',
@@ -2960,6 +2961,55 @@ class OnlineGroup(VirtualBlinkGroup):
         objc.super(OnlineGroup, self).__init__(name, expanded)
 
 
+class UnreadGroupState(object):
+    """What a BlinkGroup keeps in its addressbook or virtual group, for the
+    Unread group: in memory only, it is never stored nor synced."""
+    id = '_unread'
+    kind = None
+    position = None
+    expanded = True
+
+    def __init__(self, name):
+        self.name = name
+
+    def save(self):
+        pass
+
+
+class UnreadBlinkGroup(VirtualBlinkGroup):
+    """The contacts with unread messages, at the top of the contact list while
+    there are any. A view on the other groups, made and filled by the model
+    (ContactListModel.updateUnreadRows): on this device only, nothing is moved
+    to it or deleted from it. It is not in groupsList, only on display
+    (visibleGroupsList), so it has no position and is never searched."""
+    type = 'unread'
+    deletable = False
+    ignore_search = True
+
+    add_contact_allowed = False
+    remove_contact_allowed = False
+    delete_contact_allowed = True
+
+    # the messages waiting in the conversations of its rows
+    unread_total = 0
+
+    def __init__(self, name=NSLocalizedString("Unread", "Group name label")):
+        self.contacts = []
+        self.group = UnreadGroupState(name)
+
+    @objc.python_method
+    def isSortable(self):
+        return False
+
+    @objc.python_method
+    def defaultSortMode(self):
+        return GROUP_SORT_RECENT
+
+    @objc.python_method
+    def sortMode(self):
+        return GROUP_SORT_RECENT
+
+
 class AllContactsBlinkGroup(VirtualBlinkGroup):
     """Group representation for all contacts"""
     type = 'all_contacts'
@@ -3353,6 +3403,8 @@ class CustomListModel(NSObject):
     # validateDrop is asked over and over while the pointer moves, and only
     # the changes are worth a line.
     _drag_highlight = None
+    # The Unread group, in the model that has one (ContactListModel)
+    unread_group = None
 
     @property
     def sessionControllersManager(self):
@@ -3364,6 +3416,24 @@ class CustomListModel(NSObject):
         # groupsList; ContactListModel narrows it down when the Bonjour account
         # is selected. Only the display is affected, groupsList stays complete.
         return self.groupsList
+
+    @property
+    def allGroupsList(self):
+        # groupsList and the Unread group: every group that can have rows to redraw
+        if self.unread_group is not None and self.unread_group.contacts:
+            return [self.unread_group] + list(self.groupsList)
+        return self.groupsList
+
+    @property
+    def groupsListOffset(self):
+        # How many groups are displayed above the first one of groupsList
+        groups = self.visibleGroupsList
+        return 1 if self.unread_group is not None and len(groups) > 0 and groups[0] is self.unread_group else 0
+
+    @objc.python_method
+    def listedRow(self, item):
+        """The row to act on for a row on display (ContactListModel.listedRow)."""
+        return item
 
     # A contact filed under Deleted is shown there and nowhere else, the way
     # Sylk Mobile's Deleted folder takes a contact out of every other list.
@@ -3457,7 +3527,7 @@ class CustomListModel(NSObject):
             return 0
 
     def outlineView_shouldEditTableColumn_item_(self, outline, column, item):
-        return isinstance(item, BlinkGroup)
+        return isinstance(item, BlinkGroup) and not isinstance(item, UnreadBlinkGroup)
 
     def outlineView_isItemExpandable_(self, outline, item):
         return item is None or isinstance(item, BlinkGroup)
@@ -3476,6 +3546,8 @@ class CustomListModel(NSObject):
                 # the rows as shown: a contact hidden as deleted is not counted
                 total = sum(self.unreadCountForContact(row) for row in self.displayedContacts(item))
                 return '%s (%d)' % (item.name, total) if total else item.name
+            if isinstance(item, UnreadBlinkGroup):
+                return '%s (%d)' % (item.name, item.unread_total) if item.unread_total else item.name
             return item.name
         except Exception:
             log_gui_exception('the contact list data source (%s)' % type(item).__name__)
@@ -3674,7 +3746,7 @@ class CustomListModel(NSObject):
         if not key or outline is None:
             return []
         names = []
-        for group in getattr(self, 'groupsList', ()):
+        for group in self.allGroupsList:
             for contact in getattr(group, 'contacts', ()):
                 if self._contactMatchesKey(contact, key):
                     outline.reloadItem_reloadChildren_(contact, False)
@@ -3690,6 +3762,9 @@ class CustomListModel(NSObject):
         collapses the scroll position under the user.
         """
         self._reloadRowsForKey(getattr(notification.data, 'key', None))
+        # new rows of the Unread group show at once, read ones go a moment later
+        self.updateUnreadRows()
+        self.scheduleUnreadUpdate()
         # Unread-ordered groups move; any group's header may gain or lose
         # the Unread choice
         self.resortGroups(lambda group: group.isSortable())
@@ -3717,7 +3792,7 @@ class CustomListModel(NSObject):
 
         # every group that can show a sort control: one left on A-Z keeps its
         # order, but its header may now have something else to offer
-        self.resortGroups(lambda group: group.isSortable())
+        self.resortGroups(lambda group: group.isSortable() or isinstance(group, UnreadBlinkGroup))
 
     @objc.python_method
     def resortGroups(self, which):
@@ -3730,7 +3805,7 @@ class CustomListModel(NSObject):
             if row >= 0:
                 selected = outline.itemAtRow_(row)
 
-        for group in getattr(self, 'groupsList', ()):
+        for group in self.allGroupsList:
             if not isinstance(group, BlinkGroup) or not which(group):
                 continue
             before = list(group.contacts)
@@ -3805,7 +3880,7 @@ class CustomListModel(NSObject):
         outline = getattr(self, 'contactOutline', None)
         if outline is None:
             return
-        for group in getattr(self, 'groupsList', ()):
+        for group in self.allGroupsList:
             if isinstance(group, BlinkGroup):
                 outline.reloadItem_reloadChildren_(group, True)
 
@@ -4435,14 +4510,17 @@ class CustomListModel(NSObject):
                 if proposed_item == self.groupsList[group]:
                     return NSDragOperationNone
 
-                try:
-                    i = self.groupsList.index(proposed_item)
-                except ValueError:
-                    i = len(self.groupsList)
-                    if group == i-1:
-                        return NSDragOperationNone
+                if proposed_item is not None and proposed_item is self.unread_group:
+                    i = 0       # nothing goes above the Unread group
+                else:
+                    try:
+                        i = self.groupsList.index(proposed_item)
+                    except ValueError:
+                        i = len(self.groupsList)
+                        if group == i-1:
+                            return NSDragOperationNone
 
-                table.setDropItem_dropChildIndex_(None, i)
+                table.setDropItem_dropChildIndex_(None, i + self.groupsListOffset)
                 return NSDragOperationMove
             else:
                 # Dragging a contact
@@ -4585,6 +4663,7 @@ class CustomListModel(NSObject):
             group, blink_contact = eval(info.draggingPasteboard().stringForType_("dragged-contact"))
             if blink_contact is None:
                 # Dragging a group
+                index = max(index - self.groupsListOffset, 0)
                 g = self.groupsList[group]
                 del self.groupsList[group]
                 if group > index:
@@ -4664,7 +4743,7 @@ class CustomListModel(NSObject):
 
 
                     targetGroup = table.parentForItem_(item)
-                    targetContact = targetGroup.contacts[self.drop_on_contact_index]
+                    targetContact = self.listedRow(targetGroup.contacts[self.drop_on_contact_index])
 
                     # Two Bonjour rows are two MACHINES, not two address book
                     # entries, and there is no address book entry behind
@@ -4746,6 +4825,13 @@ class CustomListModel(NSObject):
                 return True
         else:
             sourceGroup = table.parentForItem_(items[0])
+            if sourceGroup is not None and sourceGroup is self.unread_group:
+                # dragged as the row the same contact has in the other groups
+                row = self.listedRow(items[0])
+                if row is items[0]:
+                    return False        # a conversation no contact has
+                items = [row]
+                sourceGroup = next(group for group in self.groupsList if any(contact is row for contact in group.contacts))
             if isinstance(sourceGroup, BlinkGroup):
                 contact_index = sourceGroup.contacts.index(items[0])
                 group_index = self.groupsList.index(sourceGroup)
@@ -4811,6 +4897,7 @@ class ContactListModel(CustomListModel):
         self.pending_watchers_group = PendingWatchersGroup()
         self.blocked_contacts_group = BlockedGroup()
         self.online_contacts_group = OnlineGroup()
+        self.unread_group = UnreadBlinkGroup()
         self.no_group = NoBlinkGroup()
         self.bonjour_group = BonjourBlinkGroup()
         self.addressbook_group = AddressBookBlinkGroup()
@@ -5317,8 +5404,8 @@ class ContactListModel(CustomListModel):
         # Every group that holds address book contacts, not only the ones a contact may be
         # added to: Messages and Deleted are filled by the application, and their rows
         # still show presence.
-        allowed_groups = [group for group in self.groupsList
-                          if group.add_contact_allowed or isinstance(group, AllContactsBlinkGroup)
+        allowed_groups = [group for group in self.allGroupsList
+                          if group.add_contact_allowed or isinstance(group, (AllContactsBlinkGroup, UnreadBlinkGroup))
                           or not isinstance(group, VirtualBlinkGroup)]
         for group in allowed_groups:
             for blink_contact in group.contacts:
@@ -5490,6 +5577,15 @@ class ContactListModel(CustomListModel):
 
     @property
     def visibleGroupsList(self):
+        # The Unread group is always the first, while it has rows. It is on
+        # display only: groupsList is what the user orders and what is saved.
+        groups = self.listedGroupsList
+        if groups is self.groupsList and len(groups) > 0:
+            return self.allGroupsList
+        return groups
+
+    @property
+    def listedGroupsList(self):
         # Display-only filter: when the Bonjour account is the selected
         # (default) account and HIDE_OTHER_GROUPS_FOR_BONJOUR_ACCOUNT is set,
         # only the Bonjour Neighbours group is shown. Flip the flag at the top
@@ -5505,6 +5601,234 @@ class ContactListModel(CustomListModel):
             return self.groupsList
 
         return [self.bonjour_group]
+
+    # The rows of the Unread group are second rows of contacts that are elsewhere
+    # in the list: an outline view cannot show one object under two groups. New
+    # ones are shown at once. A row goes a moment after its messages were read,
+    # not under the second click of a double-click. When it is the selected one,
+    # the selection goes to the contact's row in Messages; the conversation in
+    # the message pane stays as it is.
+    UNREAD_UPDATE_DELAY = 0.7
+    _unread_update_timer = None
+    # True while the Unread rows change: the selection moves with them, which
+    # is not the user selecting another contact (contactSelectionChanged_)
+    updating_unread_rows = False
+
+    @objc.python_method
+    @run_in_gui_thread
+    def scheduleUnreadUpdate(self):
+        if self.updating_unread_rows:
+            return
+        if self._unread_update_timer is not None:
+            self._unread_update_timer.invalidate()
+        delay = max(self.UNREAD_UPDATE_DELAY, NSEvent.doubleClickInterval() + 0.2)
+        # the default run loop mode: not while a menu, a drag or a modal panel is up
+        self._unread_update_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(delay, self, "unreadUpdateTimer:", None, False)
+
+    def unreadUpdateTimer_(self, timer):
+        self._unread_update_timer = None
+        try:
+            self.updateUnreadRows(remove=True, add_unknown=True)
+        except Exception:
+            log_gui_exception('the Unread group')
+
+    @objc.python_method
+    def conversationKeysForRow(self, row):
+        """The conversations a row stands for: all of its addresses, and the
+        instance id of a Bonjour neighbour."""
+        from SMSWindowManager import SMSWindowManager
+        canonical = SMSWindowManager()._canonical_uri
+        keys = set(canonical(str(uri.uri)) for uri in getattr(row, 'uris', ()) if uri.uri)
+        identifier = getattr(row, 'id', None)
+        if identifier and '@' not in str(identifier):
+            keys.add(canonical(str(identifier)))
+        keys.discard('')
+        return keys
+
+    @objc.python_method
+    def _groupsWithContactRows(self):
+        # Messages first: its row is the one a contact is opened by
+        groups = [group for group in self.groupsList
+                  if group is not self.online_contacts_group and not group.isDeletedGroup()]
+        return sorted(groups, key=lambda group: not group.isMessagesGroup())
+
+    @objc.python_method
+    def _otherRows(self, item):
+        """The rows the contact of an Unread row has in the other groups."""
+        for group in self._groupsWithContactRows():
+            for row in group.contacts:
+                if isinstance(item, BonjourBlinkContact):
+                    same = isinstance(row, BonjourBlinkContact) and row.id == item.id
+                else:
+                    same = (isinstance(item, BlinkPresenceContact) and isinstance(row, BlinkPresenceContact)
+                            and row.contact is item.contact)
+                if same and not self.isHiddenAsDeleted(row):
+                    yield row
+
+    @objc.python_method
+    def listedRow(self, item):
+        """The row to act on for a row on display: for one of the Unread group,
+        which goes as soon as it is read, the row the same contact has in
+        Messages, else in the first group that has it."""
+        if item is None or not any(item is row for row in self.unread_group.contacts):
+            return item
+        return next(self._otherRows(item), item)
+
+    @objc.python_method
+    def unreadRowForKey(self, key):
+        return next((row for row in self.unread_group.contacts if key in self.conversationKeysForRow(row)), None)
+
+    @objc.python_method
+    def _unreadConversations(self, shown, add_unknown):
+        """{identity: (row in another group or None, conversation key, unread
+        messages)} for the Unread group: the contact of every conversation the
+        Dock badge counts. A conversation no contact has gets a row for this
+        device only, if there is one in shown already or with add_unknown (its
+        contact may be on its way)."""
+        from SMSWindowManager import SMSWindowManager
+        counts = SMSWindowManager().countedUnreadCounts()      # not those in Deleted or Blocked
+        conversations = {}
+        if not counts:
+            return conversations
+        found = {}
+        missing = set(counts)
+        for group in self._groupsWithContactRows():
+            if not missing:
+                break
+            for row in group.contacts:
+                if not isinstance(row, (BlinkPresenceContact, BonjourBlinkContact)) or self.isHiddenAsDeleted(row):
+                    continue
+                for key in self.conversationKeysForRow(row) & missing:
+                    found[key] = row
+                    missing.discard(key)
+        for key, count in counts.items():
+            row = found.get(key)
+            if isinstance(row, BonjourBlinkContact):
+                identity = ('bonjour', row.id)
+            elif row is not None:
+                identity = ('contact', id(row.contact))
+            else:
+                identity = ('address', key)
+                if identity not in shown:
+                    if not add_unknown or not NSApp.delegate().contactsWindowController.ready:
+                        continue
+                    if '@' not in key and not pstn_e164(key, AccountManager().default_account):
+                        continue        # not an address a conversation can be opened on
+            known = conversations.get(identity)
+            conversations[identity] = (row, key, count + (known[2] if known is not None else 0))
+        return conversations
+
+    @objc.python_method
+    def _newUnreadRow(self, identity, source, key):
+        if source is None:
+            other = self.getFirstContactMatchingURI(key)        # the system address book may know the name
+            row = SearchResultContact(key, name=getattr(other, 'name', None) or key)
+        elif isinstance(source, BonjourBlinkContact):
+            row = BonjourBlinkContact(source.aor, source.bonjour_neighbour, source.id, name=source.name)
+            self._copyBonjourRow(source, row)
+        else:
+            row = BlinkPresenceContact(source.contact)
+            row.clone_presence_state(other=source)
+        row.unread_identity = identity
+        return row
+
+    @objc.python_method
+    def _copyBonjourRow(self, source, row):
+        """Bring the Unread row of a neighbour up to date; whether it changed."""
+        changed = False
+        if str(row.aor) != str(source.aor):
+            row.update_uri(source.aor)
+            changed = True
+        for name in ('bonjour_neighbour', 'name', 'detail', 'presence_state'):
+            value = getattr(source, name)
+            if getattr(row, name) != value:
+                setattr(row, name, value)
+                changed = True
+        return changed
+
+    @objc.python_method
+    @run_in_gui_thread
+    def updateUnreadRows(self, remove=False, add_unknown=False):
+        """Bring the Unread group up to date; rows that no longer belong go only
+        with remove. No notification is posted: no contact comes or goes with
+        these rows."""
+        outline = self.contactOutline
+        if outline is None or self.updating_unread_rows or len(self.groupsList) == 0:
+            return
+        if NSEvent.pressedMouseButtons():
+            self.scheduleUnreadUpdate()     # a click or a drag is going on
+            return
+        self.updating_unread_rows = True
+        try:
+            self._updateUnreadRows(outline, remove, add_unknown)
+        finally:
+            self.updating_unread_rows = False
+
+    @objc.python_method
+    def _updateUnreadRows(self, outline, remove, add_unknown):
+        group = self.unread_group
+        before = list(group.contacts)
+        shown = dict((row.unread_identity, row) for row in before)
+        conversations = self._unreadConversations(shown, add_unknown)
+
+        changed = False
+        for identity, (source, key, count) in conversations.items():
+            row = shown.get(identity)
+            if row is None:
+                group.contacts.append(self._newUnreadRow(identity, source, key))
+                changed = True
+            elif isinstance(row, BonjourBlinkContact) and self._copyBonjourRow(source, row):
+                changed = True
+
+        removed = []
+        if remove:
+            selected = []
+            rows = outline.selectedRowIndexes()
+            index = rows.firstIndex()
+            while index != NSNotFound:
+                selected.append(outline.itemAtRow_(index))
+                index = rows.indexGreaterThanIndex_(index)
+            for row in before:
+                if row.unread_identity in conversations:
+                    continue
+                if any(row is item for item in selected):
+                    # one of several selected rows, or the only one on display
+                    # for its contact, stays until the selection changes
+                    if len(selected) > 1 or not self._selectOtherRow(outline, row):
+                        continue
+                removed.append(row)
+            if removed:
+                group.contacts = [row for row in group.contacts if not any(row is item for item in removed)]
+                changed = True
+
+        total = sum(count for source, key, count in conversations.values())
+        total_changed = total != group.unread_total
+        group.unread_total = total
+        group.sortContacts()
+
+        controller = NSApp.delegate().contactsWindowController
+        if bool(before) != bool(group.contacts):
+            controller.refreshContactsList()            # the group itself comes or goes
+            BlinkLogger().log_debug('[contacts] Unread group %s' % ('shown' if group.contacts else 'hidden'))
+        elif changed:
+            controller.refreshContactsList(group)
+        elif total_changed and group.contacts:
+            outline.reloadItem_reloadChildren_(group, False)
+        for row in removed:
+            row.destroy()
+
+    @objc.python_method
+    def _selectOtherRow(self, outline, item):
+        """Move the selection from an Unread row to the row the same contact has
+        in Messages, else in the first group on display that has it; False if
+        there is none. The list does not scroll to it, so what is left in
+        Unread stays in sight."""
+        for row in self._otherRows(item):
+            index = outline.rowForItem_(row)
+            if index >= 0:
+                outline.selectRowIndexes_byExtendingSelection_(NSIndexSet.indexSetWithIndex_(index), False)
+                return True
+        return False
 
     @objc.python_method
     def bonjourAccountIsSelected(self):
@@ -7021,7 +7345,7 @@ class ContactListModel(CustomListModel):
             uris = []
         blink_contact = next(blink_contact for blink_contact in self.all_contacts_group.contacts if blink_contact.contact == contact)
         blink_contact.avatar.delete()
-        self.removeContactFromBlinkGroups(contact, [self.all_contacts_group, self.no_group, self.online_contacts_group])
+        self.removeContactFromBlinkGroups(contact, [self.all_contacts_group, self.no_group, self.online_contacts_group, self.unread_group])
         self.nc.post_notification("BlinkContactsHaveChanged", sender=self)
         self.addPendingWatchers()
         NSApp.delegate().contactsWindowController.tellMeWhenContactBecomesAvailableList.discard(contact)
@@ -7113,7 +7437,7 @@ class ContactListModel(CustomListModel):
         if not ids:
             return
         changed = []
-        for blink_group in self.groupsList:
+        for blink_group in self.allGroupsList:
             for blink_contact in blink_group.contacts:
                 if not isinstance(blink_contact, BlinkPresenceContact):
                     continue
@@ -7134,7 +7458,7 @@ class ContactListModel(CustomListModel):
                                'avatar_pending'])
 
         if set(uri_attributes | icon_attributes).intersection(notification.data.modified):
-            groups = [blink_group for blink_group in self.groupsList if any(isinstance(item, BlinkPresenceContact) and item.contact == contact for item in blink_group.contacts)]
+            groups = [blink_group for blink_group in self.allGroupsList if any(isinstance(item, BlinkPresenceContact) and item.contact == contact for item in blink_group.contacts)]
             for blink_contact in (blink_contact for blink_contact in chain(*(g.contacts for g in groups)) if blink_contact.contact == contact):
                 if uri_attributes.intersection(notification.data.modified):
                     blink_contact.detail = blink_contact.uri
@@ -7393,9 +7717,9 @@ class ContactListModel(CustomListModel):
                     group.save()
                 self.groupsList.insert(index, self.no_group)
         elif group.id == "unread":
-            # the Unread group of an earlier build: Messages sorted by unread
-            # took its place. Its local record goes, or the generic branch
-            # below would bring it back as an empty group.
+            # the stored Unread group of an earlier build: the one there is now
+            # (UnreadBlinkGroup) has no record. The old one goes, or the generic
+            # branch below would bring it back as an empty group.
             group.delete()
             return
         elif group.id == "blocked_contacts":
