@@ -380,7 +380,8 @@ class CuteMusicLink(object, metaclass=Singleton):
         self._control_failed = None  # the last write to 'agbc' that failed (logged once)
         self._alert_device = None   # the alert device as last chosen, never one of AG CuteMusic's
         self._rooms_joined = set()  # the podcasts' rooms (their session ids) once established: their end is 'remote'
-        self._ended = None          # how our last call ended, for AG CuteMusic's auto-redial ({"seq", "at", "by", "address"})
+        self._ended = None          # how our last call ended, for AG CuteMusic's auto-redial ({"seq", "at", "by", "address", "no_redial", "room"})
+        self._timed_out = set()     # the audio streams nothing was received on any more: their call is 'dropped', not hung up
         self._no_redial = {}        # address: why its last call is not to be redialled automatically (_no_redial_reason)
         self._redialling = set()    # addresses being called by AG CuteMusic's auto-redial, till the call ends
         self._unanswered = {}       # address: its automatic redials in a row not answered (_count_unanswered)
@@ -404,6 +405,7 @@ class CuteMusicLink(object, metaclass=Singleton):
             NotificationCenter().add_observer(self, name=name)
         for name in self._CALL_ENDS:
             NotificationCenter().add_observer(self, name=name)
+        NotificationCenter().add_observer(self, name='RTPStreamDidTimeout')
         self._apply_music_mode()
         # (chosen while AG CuteMusic's mixer is down: kept; with the driver the device is always there, silent until
         # the mixer comes up, Blink started before or after it)
@@ -420,6 +422,7 @@ class CuteMusicLink(object, metaclass=Singleton):
             NotificationCenter().discard_observer(self, name=name)
         for name in self._CALL_ENDS:
             NotificationCenter().discard_observer(self, name=name)
+        NotificationCenter().discard_observer(self, name='RTPStreamDidTimeout')
         self._remove_calls()
         if self._device is not None:
             set_property(self._device, BLINK_CALLS, str(os.getpid()))      # our entry gone from 'agbc'
@@ -473,6 +476,9 @@ class CuteMusicLink(object, metaclass=Singleton):
             self._keep_alert_device()
         if notification.name == 'CFGSettingsObjectDidChange' and 'audio.input_device' in notification.data.modified:
             self._apply_music_mode()
+        elif notification.name == 'RTPStreamDidTimeout':
+            if getattr(notification.sender, 'type', None) == 'audio':
+                self._timed_out.add(notification.sender)
         elif notification.name in self._CALL_ENDS and self._timer is not None:
             self._call_ended(notification)
             self._publish_calls()
@@ -681,14 +687,23 @@ class CuteMusicLink(object, metaclass=Singleton):
 
     def _call_ended(self, notification):
         """How an audio call ended, for AG CuteMusic's auto-redial: 'local' (hung up, cancelled or declined here),
-        'remote' (the other side hung up) or 'failed' (not reached: busy, declined there, no answer, network)."""
+        'remote' (the other side hung up), 'dropped' (nothing received any more: AudioController hung it up, the
+        account's hangup_on_timeout) or 'failed' (not reached: busy, declined there, no answer, network). With
+        'no_redial', why it is not to be redialled (_no_redial_reason), when it is not."""
         session, data = notification.sender, notification.data
         streams = list(getattr(session, 'streams', None) or getattr(session, 'proposed_streams', None) or [])
         if not any(getattr(stream, 'type', None) == 'audio' for stream in streams):
             return
+        timed_out = [stream for stream in streams if stream in self._timed_out]
+        self._timed_out.difference_update(timed_out)
         originator = getattr(data, 'originator', None)
         if notification.name == 'SIPSessionDidEnd':
-            by = 'remote' if originator == 'remote' else 'local'
+            if originator == 'remote':
+                by = 'remote'
+            elif timed_out and session.account.rtp.hangup_on_timeout:
+                by = 'dropped'
+            else:
+                by = 'local'
         elif originator == 'local' and (getattr(data, 'code', None) == 487 or getattr(session, 'direction', None) == 'incoming'):
             by = 'local'
         else:
@@ -706,6 +721,8 @@ class CuteMusicLink(object, metaclass=Singleton):
             self._no_redial.pop(address.lower(), None)
         self._count_unanswered(address.lower(), notification)
         self._ended = {'seq': (self._ended or {}).get('seq', 0) + 1, 'at': time.time(), 'by': by, 'address': address}
+        if reason is not None:
+            self._ended['no_redial'] = reason
         BlinkLogger().log_info('Call with %s ended (%s): told AG CuteMusic' % (address or '?', by))
 
     # Busy Here, Busy Everywhere, Decline
@@ -768,7 +785,8 @@ class CuteMusicLink(object, metaclass=Singleton):
             conference = None
         address = str(conference.target) if conference is not None else str(session.room)
         address = address.split(':', 1)[1] if address.lower().startswith(('sip:', 'sips:')) else address
-        self._ended = {'seq': (self._ended or {}).get('seq', 0) + 1, 'at': time.time(), 'by': by, 'address': address}
+        self._ended = {'seq': (self._ended or {}).get('seq', 0) + 1, 'at': time.time(), 'by': by, 'address': address,
+                       'room': True}
         BlinkLogger().log_info('Podcast in %s ended (%s, %s): told AG CuteMusic' % (session.room, by, reason))
 
     def _redial_address(self):
