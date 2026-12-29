@@ -381,6 +381,9 @@ class CuteMusicLink(object, metaclass=Singleton):
         self._alert_device = None   # the alert device as last chosen, never one of AG CuteMusic's
         self._rooms_joined = set()  # the podcasts' rooms (their session ids) once established: their end is 'remote'
         self._ended = None          # how our last call ended, for AG CuteMusic's auto-redial ({"seq", "at", "by", "address"})
+        self._no_redial = {}        # address: why its last call is not to be redialled automatically (_no_redial_reason)
+        self._redialling = set()    # addresses being called by AG CuteMusic's auto-redial, till the call ends
+        self._unanswered = {}       # address: its automatic redials in a row not answered (_count_unanswered)
 
     # Start and stop
 
@@ -696,8 +699,51 @@ class CuteMusicLink(object, metaclass=Singleton):
                                  uri.host.decode() if isinstance(uri.host, bytes) else uri.host)
         except AttributeError:
             address = ''
+        reason = self._no_redial_reason(notification)
+        if reason is not None:
+            self._no_redial[address.lower()] = reason
+        else:
+            self._no_redial.pop(address.lower(), None)
+        self._count_unanswered(address.lower(), notification)
         self._ended = {'seq': (self._ended or {}).get('seq', 0) + 1, 'at': time.time(), 'by': by, 'address': address}
         BlinkLogger().log_info('Call with %s ended (%s): told AG CuteMusic' % (address or '?', by))
+
+    # Busy Here, Busy Everywhere, Decline
+    _REFUSED = (486, 600, 603)
+
+    def _no_redial_reason(self, notification):
+        """Why an ended call must not be redialled automatically, None when it may be: the other side hung up or
+        refused it, or it was an incoming one (answered on another device, cancelled by the caller, declined here;
+        "Call completed elsewhere" is not relied upon, a proxy may leave it out of its CANCEL)."""
+        session, data = notification.sender, notification.data
+        if notification.name == 'SIPSessionDidEnd':
+            return 'the other side hung up' if getattr(data, 'originator', None) == 'remote' else None
+        if getattr(session, 'direction', None) == 'incoming':
+            return 'it was an incoming call, not taken here'
+        code = getattr(data, 'code', None)
+        if getattr(data, 'originator', None) == 'remote' and code in self._REFUSED:
+            return 'the other side refused it (%s)' % code
+        return None
+
+    # Request Timeout, Temporarily Unavailable: rang there, nobody answered
+    _NO_ANSWER = (408, 480)
+    MAX_UNANSWERED_REDIALS = 3
+
+    def _count_unanswered(self, address, notification):
+        """The automatic redials of an address in a row that nobody answered. Any other end of a call with it, or an
+        unanswered one the user made, starts over. Told by the other side only: our own timeout is the network's,
+        its redials are not limited."""
+        session, data = notification.sender, notification.data
+        failed = notification.name == 'SIPSessionDidFail'
+        if failed and getattr(session, 'direction', None) == 'incoming':
+            return      # says nothing about our calls to it, one may be in progress
+        automatic = address in self._redialling and getattr(session, 'direction', None) == 'outgoing'
+        if automatic:
+            self._redialling.discard(address)
+        if automatic and failed and getattr(data, 'originator', None) == 'remote' and getattr(data, 'code', None) in self._NO_ANSWER:
+            self._unanswered[address] = self._unanswered.get(address, 0) + 1
+        else:
+            self._unanswered.pop(address, None)
 
     def _room_changed(self, notification):
         """A podcast's room (Join Podcast: stereo over WebRTC) ending, told AG CuteMusic as a call's end, for its
@@ -892,8 +938,16 @@ class CuteMusicLink(object, metaclass=Singleton):
                 BlinkLogger().log_info('AG CuteMusic: rejoin the podcast %s' % address)
                 controller.rejoinPodcast(podcast)
                 return
+            reason = self._no_redial.get(address.lower())
+            if reason is None and self._unanswered.get(address.lower(), 0) >= self.MAX_UNANSWERED_REDIALS:
+                reason = 'no answer to %d automatic redials' % self.MAX_UNANSWERED_REDIALS
+            if reason is not None:
+                BlinkLogger().log_info('AG CuteMusic: not calling %s again, %s' % (address, reason))
+                return
             BlinkLogger().log_info('AG CuteMusic: call %s again' % address)
-            controller.startSessionWithTarget(address, media_type='audio')
+            self._redialling.add(address.lower())
+            if controller.startSessionWithTarget(address, media_type='audio') is None:
+                self._redialling.discard(address.lower())
 
     def _remove_calls(self):
         path = self._calls_path()

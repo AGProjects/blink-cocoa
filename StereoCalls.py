@@ -125,6 +125,8 @@ class StereoCalls(object, metaclass=Singleton):
         as startCompositeSessionWithStreamsOfTypes takes them, the audio as ('audio', {'stereo': True})."""
         types = ', '.join((stype[0] if isinstance(stype, tuple) else stype) for stype in stream_types)
         BlinkLogger().log_info('Stereo call requested to %s (%s): offering Opus only, with stereo=1; sprop-stereo=1' % (session_controller.target_uri, types))
+        from SessionController import call_origin
+        session_controller.call_origin = call_origin()      # for the log: lost when the call is placed later
         delay = self._engage()
         self._add(session_controller, 'BlinkSessionDidEnd', 'BlinkSessionDidFail', 'BlinkSessionCancelledBeforeDNSLookup')
 

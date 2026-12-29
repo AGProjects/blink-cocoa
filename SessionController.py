@@ -9,6 +9,7 @@ from AppKit import (NSAlertDefaultReturn,
 from Foundation import (NSBundle,
                         NSLocalizedString,
                         NSObject,
+                        NSProcessInfo,
                         NSRunLoop,
                         NSRunLoopCommonModes,
                         NSThread,
@@ -20,6 +21,7 @@ import json
 
 import os
 import re
+import sys
 import time
 import urllib.request, urllib.parse, urllib.error
 import uuid
@@ -125,6 +127,32 @@ def offered_video_sdp_lines(sdp):
             codecs.append('%s (PT %s, %s)' % (name, pt, fmtp[pt]) if pt in fmtp else '%s (PT %s)' % (name, pt))
         lines.append('Proposed video SDP: %s, %s' % (', '.join(codecs) or 'no codecs', direction))
     return lines
+
+
+EVENT_NAMES = {1: 'mouse down', 2: 'mouse up', 3: 'right mouse down', 4: 'right mouse up', 5: 'mouse moved',
+               10: 'key down', 11: 'key up', 13: 'AppKit', 14: 'system', 15: 'application', 16: 'periodic'}
+
+
+def call_origin():
+    """What is starting a call, for the log: the functions that led here, innermost first, and the last event the
+    application got with its age (a call nobody at the computer asked for has an old one, or none)."""
+    try:
+        names = []
+        frame = sys._getframe(1)
+        while frame is not None and len(names) < 10:
+            code = frame.f_code
+            if code.co_name not in ('wrapper', 'startCompositeSessionWithStreamsOfTypes', 'startSessionWithStreamOfType'):
+                names.append('%s:%s' % (os.path.splitext(os.path.basename(code.co_filename))[0], code.co_name))
+            frame = frame.f_back
+        event = NSApp.currentEvent() if NSThread.isMainThread() else None
+        if event is None:
+            last_event = 'none'
+        else:
+            age = NSProcessInfo.processInfo().systemUptime() - event.timestamp()
+            last_event = '%s %.1fs ago' % (EVENT_NAMES.get(int(event.type()), 'type %d' % event.type()), age)
+        return '%s; last event: %s' % (' < '.join(names) or '?', last_event)
+    except Exception as e:      # only a log line: never in the way of the call
+        return 'unknown (%s)' % e
 
 
 def local_camera_problem():
@@ -1584,6 +1612,7 @@ class SessionControllersManager(object, metaclass=Singleton):
 
 @implementer(IObserver)
 class SessionController(NSObject):
+    call_origin = None          # what started the call, when it is placed later (StereoCalls.start)
 
     session = None
     state = STATE_IDLE
@@ -2347,6 +2376,11 @@ class SessionController(NSObject):
                 if self.session is None and not self.streamHandlers:
                     SessionControllersManager().removeController(self)
                 return False
+
+        # What started the call: a redial nobody asked for can be told from the log
+        origin, self.call_origin = self.call_origin, None
+        if (self.session is None or self.state in (STATE_FINISHED, STATE_DNS_FAILED, STATE_FAILED)) and not self.open_chat_window_only:
+            self.log_info("Outgoing call to %s (%s) started by %s" % (self.target_uri, ', '.join(stypes), origin or call_origin()))
 
         self.finished = False
     
